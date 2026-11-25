@@ -157,6 +157,8 @@ struct FeigangcaoServerConfig {
     std::string cls_model;       // 分类模型
     std::string cls_label;       // 分类标签文件（可空）
     std::string device = "cuda";
+    // 定位框置信度门槛：选出的最高置信度框低于此值时不送分类模型（0 = 不启用）
+    float det_conf_threshold = 0.0f;
     // 有效检测范围（按工位区分，station_id 匹配请求里的 station_id）：
     // 取最高置信度框后，其中心点在对应多边形内才送分类；
     // 不配置本项或 station_id 无匹配则不做范围过滤（全局检测）。
@@ -195,6 +197,10 @@ struct TiangangfujianServerConfig {
     float dir_flip_conf_threshold = 0.0f;
     // OCR 纠错开关：每段结果第 3 位固定 'T'；第 11 位限定 A/W/X，识别为其他字符（如 K）改为 'X'
     bool char_correction = false;
+    // 字符重复定位去重开关：同一字符区域被定位为两个几乎重合的框时，保留置信度高的那个
+    bool char_dedup = true;
+    // 断面前缀投票纠错开关：检测出多个断面时，各断面 OCR 文本前 10 位逐位按多数投票统一
+    bool prefix_correction = true;
     std::string device = "cuda";
     // 全局固定检测区域：roi1、roi2… [[x1,y1],[x2,y2]] 两点正矩形；不配置则整图检测
     std::vector<std::array<int, 4>> rois;

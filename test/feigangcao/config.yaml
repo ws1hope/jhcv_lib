@@ -8,6 +8,7 @@ models:
   cls_label: ""
 inference:
   device: "gpu"
+  # det_conf_threshold: 0.5   # 定位框置信度低于此值时不送分类模型（不配置或 0 = 不启用）
 # 有效检测范围（按工位区分）：station_id 匹配请求中的 station_id。
 # 多边形顶点为图像坐标（N 点多边形，>=3 点才启用）；
 # 取中心点落在多边形内的定位框作为候选，再从中选置信度最高的送入分类模型；

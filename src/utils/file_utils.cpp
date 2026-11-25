@@ -244,6 +244,8 @@ JHDeepCore::TiangangfujianServerConfig FileHelper::loadTiangangfujianConfig(cons
         cfg.ocr_label = node["models"]["ocr_label"].as<std::string>("");
         cfg.dir_flip_conf_threshold = node["models"]["dir_flip_conf_threshold"].as<float>(0.0f);
         cfg.char_correction = node["models"]["char_correction"].as<bool>(false);
+        cfg.char_dedup = node["models"]["char_dedup"].as<bool>(true);
+        cfg.prefix_correction = node["models"]["prefix_correction"].as<bool>(true);
     }
 
     if (node["inference"]) {
@@ -353,6 +355,7 @@ JHDeepCore::FeigangcaoServerConfig FileHelper::loadFeigangcaoConfig(const std::s
 
     if (node["inference"]) {
         cfg.device = node["inference"]["device"].as<std::string>("cuda");
+        cfg.det_conf_threshold = node["inference"]["det_conf_threshold"].as<float>(cfg.det_conf_threshold);
     }
 
     // 有效检测范围（按工位区分）：stations 列表（station_id + points）

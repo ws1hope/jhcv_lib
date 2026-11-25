@@ -3,6 +3,8 @@
 #include "file_utils.h"
 #include "json.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -14,6 +16,44 @@
 using json = nlohmann::json;
 
 namespace JHDeepCore {
+
+// 路径展开：'#' 分隔多个路径，每个 token 若为目录则收集其中图片文件
+// （按扩展名过滤、文件名排序，不递归子目录），为文件时原样保留。
+// 不存在的路径原样保留，由 imread 失败走 NG 分支。HTTP 入口对非法路径
+// 使用 error_code 重载，避免抛异常。
+static std::vector<std::string> expandPicturePaths(const std::string& picture_path)
+{
+    static const char* kImageExts[] = {
+        ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"
+    };
+
+    std::vector<std::string> out;
+    for (const std::string& tok : FileHelper::splitStringByCsharp(picture_path)) {
+        if (tok.empty()) continue;
+
+        std::error_code ec;
+        if (std::filesystem::is_directory(tok, ec)) {
+            std::vector<std::string> dir_images;
+            for (const auto& entry : std::filesystem::directory_iterator(tok, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                std::string ext = entry.path().extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                for (const char* image_ext : kImageExts) {
+                    if (ext == image_ext) {
+                        dir_images.push_back(entry.path().string());
+                        break;
+                    }
+                }
+            }
+            std::sort(dir_images.begin(), dir_images.end());
+            for (auto& p : dir_images) out.push_back(std::move(p));
+        } else {
+            out.push_back(tok);
+        }
+    }
+    return out;
+}
 
 class TiangangfujianServicePrivate {
 public:
@@ -58,11 +98,22 @@ public:
              << " heat:" << heat_number
              << " path:" << picture_path << std::endl;
 
-        // 单图：取 '#' 分隔后的第一个路径
-        std::vector<std::string> path_array = FileHelper::splitStringByCsharp(picture_path);
-        std::string first_path = path_array.empty() ? picture_path : path_array[0];
+        // 支持多路径（'#' 分隔）与文件夹路径：文件夹自动展开为其中的图片
+        std::vector<std::string> picture_paths = expandPicturePaths(picture_path);
+        if (picture_paths.empty()) {
+            // 保底：路径为空/无法解析时仍走单图分支，返回 NG 结果
+            picture_paths.push_back(picture_path);
+        }
+        fout << "infer " << picture_paths.size() << " image(s)" << std::endl;
 
-        json root = buildResult(first_path, station_id, false, fout, "");
+        json root;
+        root["station_id"] = station_id;
+        json all_results = json::array();
+        for (int pic_number = 0; pic_number < (int)picture_paths.size(); pic_number++) {
+            all_results.push_back(
+                buildResult(picture_paths[pic_number], station_id, pic_number + 1, false, fout, ""));
+        }
+        root["all_results"] = all_results;
 
         std::cout << "[RESULT] " << root.dump() << std::endl;
         fout.close();
@@ -87,12 +138,26 @@ public:
         std::cout << "  out_dir: " << local_out_dir << std::endl;
         std::cout << std::endl;
 
-        std::vector<std::string> path_array = FileHelper::splitStringByCsharp(image_path);
-        std::string first_path = path_array.empty() ? image_path : path_array[0];
+        // 支持多路径（'#' 分隔）与文件夹路径：文件夹自动展开为其中的图片
+        std::vector<std::string> picture_paths = expandPicturePaths(image_path);
+        if (picture_paths.empty()) {
+            picture_paths.push_back(image_path);
+        }
+        std::cout << "[INFO] infer " << picture_paths.size() << " image(s)" << std::endl;
 
         auto start = std::chrono::high_resolution_clock::now();
         std::ofstream fout;  // 本地测试不写日志
-        json root = buildResult(first_path, station_id, true, fout, local_out_dir);
+        json all_results = json::array();
+        bool any_ng = false;
+        for (int pic_number = 0; pic_number < (int)picture_paths.size(); pic_number++) {
+            json item = buildResult(picture_paths[pic_number], station_id, pic_number + 1,
+                                    true, fout, local_out_dir);
+            if (item.value("state_flag", "NG") == "NG") any_ng = true;
+            all_results.push_back(item);
+        }
+        json root;
+        root["station_id"] = station_id;
+        root["all_results"] = all_results;
         auto end = std::chrono::high_resolution_clock::now();
         auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
 
@@ -102,30 +167,23 @@ public:
         std::cout << "total time: " << total_ms << " ms" << std::endl;
 
         // state_flag=NG（读图失败或 OCR 无结果）返回 1，便于批量测试汇总
-        std::string state_flag = "NG";
-        if (root.contains("all_results") && root["all_results"].is_array() &&
-            !root["all_results"].empty()) {
-            state_flag = root["all_results"][0].value("state_flag", "NG");
-        }
-        return (state_flag == "NG") ? 1 : 0;
+        return any_ng ? 1 : 0;
     }
 
 private:
-    // 单图处理，返回标准嵌套 JSON（同 fujian）：
-    //   {station_id, all_results: [{picture_id=1, state_flag, zifu_type="Penma",
-    //                               penma_version="new", result, picture_path}]}
+    // 单图处理，返回单个结果 item（同 fujian）：
+    //   {picture_id, state_flag, zifu_type="Penma", penma_version="new",
+    //    result, picture_path}
+    //   由调用方循环多张图片后组装 {station_id, all_results:[...]}；
     //   图像解析失败 / OCR 无结果 -> state_flag=NG, result=""，
     //   picture_path：成功时为结果图路径，失败时为请求的图片路径
     json buildResult(const std::string& picture_path,
-                     int station_id, bool verbose,
+                     int station_id, int picture_id, bool verbose,
                      std::ofstream& fout,
                      const std::string& out_dir)
     {
-        json root;
-        root["station_id"] = station_id;
-
         json item;
-        item["picture_id"] = 1;
+        item["picture_id"] = picture_id;
         item["zifu_type"] = "Penma";
         item["penma_version"] = "new";
 
@@ -134,8 +192,7 @@ private:
             item["state_flag"] = "NG";
             item["result"] = "";
             item["picture_path"] = path;
-            root["all_results"] = json::array({item});
-            return root;
+            return item;
         };
 
         cv::Mat src_img = cv::imread(picture_path);
@@ -146,7 +203,8 @@ private:
 
         Pipeline::TiangangfujianPipelineResult pr = pipeline_->process(src_img, verbose);
 
-        // 结果图保存路径：本地测试用 out_dir，服务端用 result_dir
+        // 结果图保存路径：本地测试用 out_dir，服务端用 result_dir；
+        // 服务端文件名带 picture_id，多张图同一秒内不互相覆盖
         std::string save_path;
         std::string stem;
         if (verbose) {
@@ -162,11 +220,11 @@ private:
             FileHelper::ensureDirectoryExists(folderPath);
 
             save_path = cv::format(
-                "%s\\station_%02d\\%d%02d%02d\\%d%02d%02d%02d%02d%02d.jpg",
+                "%s\\station_%02d\\%d%02d%02d\\%d%02d%02d%02d%02d%02d_%d.jpg",
                 config_.result_dir.c_str(), station_id,
                 t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
                 t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
-                t->tm_hour, t->tm_min, t->tm_sec);
+                t->tm_hour, t->tm_min, t->tm_sec, picture_id);
         }
 
         if (!pr.annotated_image.empty()) {
@@ -194,11 +252,11 @@ private:
                         t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
                     FileHelper::ensureDirectoryExists(cropFolder);
                     crop_path = cv::format(
-                        "%s\\station_%02d\\%d%02d%02d\\%d%02d%02d%02d%02d%02d_sec_%02d.jpg",
+                        "%s\\station_%02d\\%d%02d%02d\\%d%02d%02d%02d%02d%02d_%d_sec_%02d.jpg",
                         config_.section_crop_dir.c_str(), station_id,
                         t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
                         t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
-                        t->tm_hour, t->tm_min, t->tm_sec, i + 1);
+                        t->tm_hour, t->tm_min, t->tm_sec, picture_id, i + 1);
                 }
                 cv::imwrite(crop_path, pr.sections[i].section_image);
                 if (verbose) {
@@ -228,11 +286,11 @@ private:
                             t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
                         FileHelper::ensureDirectoryExists(cropFolder);
                         crop_path = cv::format(
-                            "%s\\station_%02d\\%d%02d%02d\\%d%02d%02d%02d%02d%02d_sec_%02d_char_%02d.jpg",
+                            "%s\\station_%02d\\%d%02d%02d\\%d%02d%02d%02d%02d%02d_%d_sec_%02d_char_%02d.jpg",
                             config_.char_crop_dir.c_str(), station_id,
                             t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
                             t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
-                            t->tm_hour, t->tm_min, t->tm_sec, i + 1, ci + 1);
+                            t->tm_hour, t->tm_min, t->tm_sec, picture_id, i + 1, ci + 1);
                     }
                     cv::imwrite(crop_path, chr.image_after_flip);
                     char_idx++;
@@ -249,9 +307,8 @@ private:
         item["state_flag"] = pr.all_results.empty() ? "NG" : "OK";
         item["result"] = pr.all_results;
         item["picture_path"] = save_path;
-        root["all_results"] = json::array({item});
 
-        return root;
+        return item;
     }
 
     TiangangfujianServerConfig config_;

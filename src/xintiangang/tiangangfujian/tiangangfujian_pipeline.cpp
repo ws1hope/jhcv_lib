@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <map>
 #include <numeric>
 
 #include <opencv2/imgcodecs.hpp>
@@ -41,6 +42,56 @@ static std::string correctPenmaTextAt(const std::string& in, int offset)
         if (c != 'A' && c != 'W' && c != 'X') c = 'X';
     }
     return out;
+}
+
+// 断面前缀投票纠错（config_.prefix_correction 开启时调用）：
+// 业务前提：断面检测定位出多个结果时，各断面 OCR 文本的前 10 位一定相同
+// （仅末尾断面编号不同）。对前 10 位逐位做多数投票：
+//   某位上出现次数最多（>=2 票且无并列）的字符为基准，
+//   与基准不一致的断面该位纠正为基准字符；
+//   该位并列或有效票 <2 时不纠错；文本长度不足该位的断面不参与该位。
+// 返回纠正的字符总数（用于日志）。直接修改各 sec.ocr_text。
+static int correctSectionPrefixes(std::vector<TiangangfujianSectionResult>& sections)
+{
+    const int kPrefixLen = 10;
+
+    std::vector<TiangangfujianSectionResult*> valid;
+    for (auto& sec : sections) {
+        if (!sec.ocr_text.empty()) valid.push_back(&sec);
+    }
+    if (valid.size() < 2) return 0;
+
+    int corrected = 0;
+    for (int pos = 0; pos < kPrefixLen; pos++) {
+        std::map<char, int> votes;
+        for (const auto* sec : valid) {
+            if ((int)sec->ocr_text.size() > pos) votes[sec->ocr_text[pos]]++;
+        }
+        if (votes.size() < 2) continue;
+
+        char best = 0;
+        int best_count = 0;
+        bool tie = false;
+        for (const auto& kv : votes) {
+            if (kv.second > best_count) {
+                best = kv.first;
+                best_count = kv.second;
+                tie = false;
+            } else if (kv.second == best_count) {
+                tie = true;
+            }
+        }
+        // 基准需获得多数（>=2 票且无并列）
+        if (best_count < 2 || tie) continue;
+
+        for (auto* sec : valid) {
+            if ((int)sec->ocr_text.size() > pos && sec->ocr_text[pos] != best) {
+                sec->ocr_text[pos] = best;
+                corrected++;
+            }
+        }
+    }
+    return corrected;
 }
 
 TiangangfujianPipeline::TiangangfujianPipeline(const TiangangfujianServerConfig& config)
@@ -117,6 +168,31 @@ TiangangfujianPipelineResult TiangangfujianPipeline::process(const cv::Mat& imag
         [](const TiangangfujianSectionResult& a, const TiangangfujianSectionResult& b) {
             return a.bbox_on_src.x < b.bbox_on_src.x;
         });
+
+    // 单字符识别结果视为误检（污渍/杂点被检出为孤立单字符断面）：
+    // 不参与前缀投票、不拼入 result、不画在结果图上。
+    // 剔除后再做前缀投票，避免误检结果污染多数投票。
+    std::vector<TiangangfujianSectionResult> valid_sections;
+    for (auto& sec : sections) {
+        if (sec.ocr_text.size() == 1) {
+            if (verbose) {
+                std::cout << "[INFO] drop single-char section: \"" << sec.ocr_text
+                          << "\"" << std::endl;
+            }
+            continue;
+        }
+        valid_sections.push_back(std::move(sec));
+    }
+    sections = std::move(valid_sections);
+
+    // 多断面前 10 位多数投票纠错（业务前提：前 10 位一定相同）
+    if (config_.prefix_correction) {
+        int fixed = correctSectionPrefixes(sections);
+        if (verbose && fixed > 0) {
+            std::cout << "[INFO] prefix vote: " << fixed
+                      << " char(s) corrected in section prefixes" << std::endl;
+        }
+    }
 
     result.sections = sections;
     result.all_results = joinSectionTexts(sections);
@@ -281,9 +357,52 @@ void TiangangfujianPipeline::detectAndRotateChars(const cv::Mat& section_roi,
     auto& det = results[0];
     std::vector<CharAngleInfo> char_infos;
 
-    for (int i = 0; i < det.num_detections; i++) {
-        auto& d = det.detections[i];
-        auto& mask_full = det.masks[i];
+    // 字符重复定位去重（config_.char_dedup 开关，默认开）：
+    // char_seg 的 NMS 阈值放宽到 0.9 以保留密集字符，副作用是同一字符区域
+    // 可能输出两个高度重叠的框（IoU 通常 0.6~0.9，NMS 0.9 拦不住）。
+    // 按 IoU > 0.6 判为重复（相邻不同字符组并排排列，IoU 远低于此），
+    // 保留置信度高的框。必须在旋转/判向/OCR 之前做：
+    //   1) 重复框会污染旋转角度投票与中心点计算
+    //   2) 几何判向按 3 个字符投票，多出的重复框会导致默认判 0 度
+    //   3) OCR 拼接会出现重复文本，且纠错位（第 3/11 位）偏移会算错
+    std::vector<int> keep_idx;
+    if (config_.char_dedup && det.num_detections > 1) {
+        std::vector<char> removed(det.num_detections, 0);
+        for (int i = 0; i < det.num_detections; i++) {
+            if (removed[i]) continue;
+            for (int j = i + 1; j < det.num_detections; j++) {
+                if (removed[j]) continue;
+                const cv::Rect& a = det.detections[i].bbox;
+                const cv::Rect& b = det.detections[j].bbox;
+                int inter_area = (a & b).area();
+                if (inter_area <= 0) continue;
+                int union_area = a.area() + b.area() - inter_area;
+                if (union_area <= 0) continue;
+                float iou = (float)inter_area / union_area;
+                if (iou <= 0.6f) continue;
+                // 保留置信度高的框，另一个剔除
+                if (det.detections[j].confidence > det.detections[i].confidence) {
+                    removed[i] = 1;
+                    break;
+                }
+                removed[j] = 1;
+            }
+        }
+        for (int i = 0; i < det.num_detections; i++) {
+            if (!removed[i]) keep_idx.push_back(i);
+        }
+        int removed_count = det.num_detections - (int)keep_idx.size();
+        if (removed_count > 0) {
+            std::cout << "[INFO] char dedup: " << removed_count
+                      << " duplicate box(es) removed" << std::endl;
+        }
+    } else {
+        for (int i = 0; i < det.num_detections; i++) keep_idx.push_back(i);
+    }
+
+    for (int idx : keep_idx) {
+        auto& d = det.detections[idx];
+        auto& mask_full = det.masks[idx];
 
         cv::Rect safe = ImageHelper::safeClampROI(
             d.bbox.x, d.bbox.y, d.bbox.width, d.bbox.height,

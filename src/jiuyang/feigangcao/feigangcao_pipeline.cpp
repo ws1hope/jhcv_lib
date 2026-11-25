@@ -111,6 +111,20 @@ FeigangcaoPipelineResult FeigangcaoPipeline::process(const cv::Mat& image,
     result.roi = roi;
     result.det_confidence = sel.confidence;
 
+    // 置信度门槛：低于配置阈值时不送分类模型，直接返回（结果图画框并标注 LOW CONF）
+    if (sel.confidence < config_.det_conf_threshold) {
+        result.low_confidence = true;
+        if (verbose) {
+            std::cout << "  det conf=" << sel.confidence
+                      << " < threshold=" << config_.det_conf_threshold
+                      << ", skip classification" << std::endl;
+        }
+        auto t_skip = std::chrono::high_resolution_clock::now();
+        result.inference_time_ms = std::chrono::duration<double, std::milli>(t_skip - t0).count();
+        result.annotated_image = createAnnotatedImage(image, result);
+        return result;
+    }
+
     if (verbose) {
         std::cout << "  best det[" << best << "] roi=(" << roi.x << "," << roi.y
                   << "," << roi.width << "," << roi.height << ")" << std::endl;
@@ -161,6 +175,12 @@ cv::Mat FeigangcaoPipeline::createAnnotatedImage(
     if (result.out_of_roi) {
         cv::putText(annotated, "OUT OF ROI", cv::Point(10, 60),
                     cv::FONT_HERSHEY_SIMPLEX, 2.0, cv::Scalar(255, 0, 0), 5);
+    }
+
+    // 定位框置信度低于阈值而跳过分类：图上标注（与 OUT OF ROI 互斥）
+    if (result.low_confidence) {
+        cv::putText(annotated, "LOW CONF", cv::Point(10, 60),
+                    cv::FONT_HERSHEY_SIMPLEX, 2.0, cv::Scalar(0, 0, 255), 5);
     }
 
     // 定位框：绿色，左上角写置信度

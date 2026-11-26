@@ -2,6 +2,10 @@
 
 > 状态：已实现（HTTP 服务），单测 `enter_event_test` 全部通过
 > 范围：HTTP 服务（`tedai_juanqu_service` + `tedai_juanqu_pipeline`），**不改 DLL**
+>
+> **2026-11-25 更新**：leave 判定已简化——"上一帧中心→本帧中心"线段与出口
+> 感应线有交点、且本帧中心已出区域多边形即发 1 条（不再判 qishi 侧别方向；
+> 触发后轨迹即丢弃，不再有持续红框）。以 `doc/http_enter_events.md` 为准。
 
 ## 1. 目标
 

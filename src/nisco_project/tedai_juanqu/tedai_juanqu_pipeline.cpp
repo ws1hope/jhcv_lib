@@ -296,8 +296,8 @@ void TedaiJuanquPipeline::updateEnterEvents(int camera_id,
     if (!config_.events.enable) return;
 
     // 出界 raw 池构建：与本区域三区域判定相同的类别规则，再只保留中心已出
-    // 本区域多边形的框。用于 leave 的跨线匹配（上一帧区域内 -> 本帧出界框）
-    // 与已离开卷出界后的红框标记。
+    // 本区域多边形的框。用于 leave 的跨线匹配（上一帧区域内 -> 本帧出界框），
+    // 触发帧在该框上画一次红框。
     // 注：camera5 分类的 classid==2 附加条件不在此复现（classify_result_id
     // 不在本函数作用域），出界池仅按 classid==0 且面积阈值过滤。
     auto buildExitedPool = [&](int roi_index) {
@@ -368,6 +368,7 @@ void TedaiJuanquPipeline::updateEnterEvents(int camera_id,
             (roi_index == 0) ? out.inside : out.outside;
 
         ReelEventGate gate;
+        gate.contour = roi.contour_points;  // leave 的"本帧中心已出区域"判定用
         if (roi.qishi_zhongzhi_points.size() >= 2) {
             gate.has_axis = true;
             gate.qishi = roi.qishi_zhongzhi_points[0];

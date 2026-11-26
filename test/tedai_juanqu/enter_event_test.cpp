@@ -9,6 +9,16 @@
 //  6. 漏检后同一盘卷重现 -> 去重缓存生效，不发
 //  7. 未配置 qishi（camera4 现状）-> 新出现即进入，取 y 最小
 //  8. 超过 track_timeout_ms 未请求 -> 重建基线，不发
+// 10. 跨过出口感应线 -> 1 条 leave；红框只在触发帧；抖回区内不二次发
+// 11. 在区域内往返移动（未跨线）-> 不发 leave
+// 12. 未配置感应线（has_gate=false）-> 不发 leave
+// 13/14. leave 之后不再有标记/事件（轨迹发完即弃）
+// 15. 出界框跨线 -> 1 条 leave + 触发帧红框
+// 16. 出界框未跨线 -> 不发 leave，轨迹不被劫持
+// 17. 出界框不参与 enter
+// 18. 线段跨过 gate 但本帧中心仍在区域多边形内 -> 不发 leave
+// 19. leave 后中心抖回区内再出去 -> 只发一次（leave 位置缓存）
+// 20. A 卷 leave 后，正常在跟的 B 卷仍能自己发 leave
 
 #include "reel_region_tracker.h"
 
@@ -241,6 +251,8 @@ int main()
 
         int leave_count = 0;
         ReelEnterEvent leave_ev;
+        int left_marker_y = -1;
+        int dup_y = -1;
         const int ys[] = {250, 400, 550, 700, 850, 1000, 1150, 1300};
         for (int i = 0; i < 8; i++) {
             now += 100;
@@ -253,12 +265,14 @@ int main()
                     leave_ev = ev;
                 }
             }
+            if (!dbg.left_visible.empty()) left_marker_y = dbg.left_visible[0].y;
+            if (!dbg.duplicated.empty()) dup_y = dbg.duplicated[0].y;
         }
-        expect(leave_count == 1 && leave_ev.type == "leave" && leave_ev.y == 1150,
+        expect(leave_count == 1 && leave_ev.type == "leave" && leave_ev.y == 1000,
                "crossing exit gate emits exactly one leave");
-        expect(dbg.left_count == 1 && dbg.left_visible.size() == 1 &&
-                   dbg.left_visible[0].y == 1300,
-               "departed reel still visible in left_visible");
+        expect(left_marker_y == 1000, "red box only on the crossing frame");
+        expect(dup_y == 1150, "post-leave wobble suppressed by leave cache");
+        expect(dbg.left_count == 0, "no persistent red box after leave");
 
         // 已报离开的卷被淘汰后重现 -> 视为新卷，不再发 leave
         for (int i = 0; i < 4; i++) {
@@ -330,7 +344,7 @@ int main()
         expect(leave_count == 0, "no gate configured emits no leave");
     }
 
-    // 13) 出界标记前提：未发过 leave 的卷，区域框丢失 + raw 可见 -> 不标红
+    // 13) 未跨线的丢帧：轨迹保持原位，无标记无事件
     {
         ReelRegionTracker tracker(makeConfig());
         long long now = 40000;
@@ -342,10 +356,10 @@ int main()
         tracker.update(1, "inside", 1, {}, gate, now, &events, &dbg,
                        {makeBox(650, 650)});
         expect(dbg.left_count == 0 && events.empty(),
-               "no fired_leave -> no exit marker");
+               "track miss without crossing -> no marker");
     }
 
-    // 14) 出界标记：fired_leave 的卷出区域后 raw 仍可见 -> 标红一帧；之后不再标
+    // 14) leave 之后的后续帧：出界框仍可见也不再发 leave、不再画红框
     {
         ReelEventGate vg;
         vg.has_axis = true;
@@ -372,20 +386,20 @@ int main()
                            &events, &dbg);
         }
 
-        // 已发 leave 的卷中心出了多边形（区域框消失），raw 里仍可见 -> 标红一帧
+        // leave 已在 ys=1000 的跨线帧发出；此后区域框/出界框都不再有事件与红框
         now += 100;
         events.clear();
         tracker.update(1, "inside", 1, {}, vg, now, &events, &dbg,
                        {makeBox(1000, 1300)});
-        expect(events.empty() && dbg.left_count == 1 &&
-                   dbg.left_visible.size() == 1 && dbg.left_visible[0].y == 1300,
-               "fired_leave reel exiting region gets one raw marker");
+        expect(events.empty() && dbg.left_count == 0,
+               "after leave: later raw frames emit nothing");
 
         now += 100;
         events.clear();
         tracker.update(1, "inside", 1, {}, vg, now, &events, &dbg,
                        {makeBox(1000, 1450)});
-        expect(dbg.left_count == 0, "exit marker only on first miss");
+        expect(events.empty() && dbg.left_count == 0,
+               "after leave: raw frames keep emitting nothing");
     }
 
     // 15) 出界框跨线离开：上一帧区域内 -> 本帧区域框为空、只有出界 raw 框，
@@ -435,7 +449,7 @@ int main()
                    dbg.motion[0].from.y == 900 && dbg.motion[0].to.y == 1040,
                "raw-cross: motion segment recorded as crossed");
 
-        // 后续帧出界框仍可见：丢失首帧就近红框，但不再发 leave
+        // 后续帧出界框仍可见：轨迹已丢弃，不再发 leave、不再画红框
         now += 100;
         events.clear();
         tracker.update(2, "inside", 1, {}, vg, now, &events, &dbg,
@@ -444,8 +458,8 @@ int main()
         for (const auto &ev : events) {
             if (ev.type == "leave") leave_count++;
         }
-        expect(leave_count == 0 && dbg.left_count == 1,
-               "raw-cross: later frames keep red box without new leave");
+        expect(leave_count == 0 && dbg.left_count == 0,
+               "raw-cross: later frames emit nothing further");
     }
 
     // 16) 出界框未跨线：不发 leave，轨迹保持原位不被劫持
@@ -515,6 +529,146 @@ int main()
                        {makeBox(1000, 100)});
         expect(events.empty() && !dbg.has_event && dbg.new_count == 0,
                "raw box near qishi never triggers enter");
+    }
+
+    // 18) 线段跨过 gate 但本帧中心仍在区域多边形内 -> 不发 leave
+    //     三角形多边形把 gate 段包在内部：中心始终在多边形内，即使运动
+    //     线段与 gate 段相交（旧侧别判定会发，新"中心出区"判定不发）
+    {
+        ReelEventGate vg;
+        vg.has_axis = true;
+        vg.qishi.x = 1000;
+        vg.qishi.y = 0;
+        vg.zhongzhi.x = 1000;
+        vg.zhongzhi.y = 1000;
+        vg.has_gate = true;
+        vg.gate_a.x = 400;
+        vg.gate_a.y = 1000;
+        vg.gate_b.x = 1600;
+        vg.gate_b.y = 1000;
+        vg.contour = {{0, 0}, {2000, 0}, {1000, 2000}};
+
+        ReelRegionTracker tracker(makeConfig());
+        long long now = 80000;
+        std::vector<ReelEnterEvent> events;
+        ReelEnterDebug dbg;
+        tracker.update(1, "inside", 1, {makeBox(1000, 900)}, vg, now, &events,
+                       &dbg);
+        int leave_count = 0;
+        const int ys[] = {1000, 1150, 1300};
+        for (int i = 0; i < 3; i++) {
+            now += 100;
+            events.clear();
+            tracker.update(1, "inside", 1, {makeBox(1000, ys[i])}, vg, now,
+                           &events, &dbg);
+            for (const auto &ev : events) {
+                if (ev.type == "leave") leave_count++;
+            }
+        }
+        expect(leave_count == 0,
+               "crossing gate inside polygon emits no leave");
+    }
+
+    // 19) leave 后同卷中心抖回区内再出去 -> 只发一次（leave 位置缓存）
+    {
+        ReelEventGate vg;
+        vg.has_axis = true;
+        vg.qishi.x = 1000;
+        vg.qishi.y = 0;
+        vg.zhongzhi.x = 1000;
+        vg.zhongzhi.y = 1000;
+        vg.has_gate = true;
+        vg.gate_a.x = 400;
+        vg.gate_a.y = 1000;
+        vg.gate_b.x = 1600;
+        vg.gate_b.y = 1000;
+
+        ReelRegionTracker tracker(makeConfig());
+        long long now = 90000;
+        std::vector<ReelEnterEvent> events;
+        ReelEnterDebug dbg;
+        tracker.update(1, "inside", 1, {makeBox(1000, 900)}, vg, now, &events,
+                       &dbg);
+        int leave_count = 0;
+        // 跨线离开（出界框），轨迹随即丢弃
+        now += 100;
+        tracker.update(1, "inside", 1, {}, vg, now, &events, &dbg,
+                       {makeBox(1000, 1040)});
+        for (const auto &ev : events) {
+            if (ev.type == "leave") leave_count++;
+        }
+        // 中心抖回区内（距 leave 位置 50px < 150px）：不建轨迹
+        now += 100;
+        events.clear();
+        tracker.update(1, "inside", 1, {makeBox(1000, 990)}, vg, now, &events,
+                       &dbg);
+        // 再跨线出去：无轨迹 -> 不再发 leave
+        now += 100;
+        events.clear();
+        tracker.update(1, "inside", 1, {}, vg, now, &events, &dbg,
+                       {makeBox(1000, 1100)});
+        for (const auto &ev : events) {
+            if (ev.type == "leave") leave_count++;
+        }
+        expect(leave_count == 1,
+               "wobble-back after leave emits no second leave");
+    }
+
+    // 20) A 卷 leave 后，正常在跟的 B 卷仍能自己发 leave（防串卷）
+    {
+        ReelEventGate vg;
+        vg.has_axis = true;
+        vg.qishi.x = 1000;
+        vg.qishi.y = 0;
+        vg.zhongzhi.x = 1000;
+        vg.zhongzhi.y = 1000;
+        vg.has_gate = true;
+        vg.gate_a.x = 400;
+        vg.gate_a.y = 1000;
+        vg.gate_b.x = 1600;
+        vg.gate_b.y = 1000;
+
+        ReelRegionTracker tracker(makeConfig());
+        long long now = 100000;
+        std::vector<ReelEnterEvent> events;
+        ReelEnterDebug dbg;
+        tracker.update(1, "inside", 1, {makeBox(1000, 900), makeBox(1000, 600)},
+                       vg, now, &events, &dbg);
+        int leave_count = 0;
+        int first_y = -1;
+        int second_y = -1;
+        // A 卷跨线离开（出界框），B 卷继续在区域内被跟踪
+        now += 100;
+        events.clear();
+        tracker.update(1, "inside", 1, {makeBox(1000, 600)}, vg, now, &events,
+                       &dbg, {makeBox(1000, 1040)});
+        for (const auto &ev : events) {
+            if (ev.type == "leave") {
+                leave_count++;
+                first_y = ev.y;
+            }
+        }
+        // B 卷逐步下移后也跨线离开（A 已丢弃，不会抢 B 的框/号）
+        now += 100;
+        events.clear();
+        tracker.update(1, "inside", 1, {makeBox(1000, 750)}, vg, now, &events,
+                       &dbg);
+        now += 100;
+        events.clear();
+        tracker.update(1, "inside", 1, {makeBox(1000, 900)}, vg, now, &events,
+                       &dbg);
+        now += 100;
+        events.clear();
+        tracker.update(1, "inside", 1, {makeBox(1000, 1000)}, vg, now, &events,
+                       &dbg);
+        for (const auto &ev : events) {
+            if (ev.type == "leave") {
+                leave_count++;
+                second_y = ev.y;
+            }
+        }
+        expect(leave_count == 2 && first_y == 1040 && second_y == 1000,
+               "follower reel still fires its own leave after lead reel");
     }
 
     std::printf("\n%s (%d failure(s))\n", g_failed == 0 ? "ALL PASS" : "FAILED",

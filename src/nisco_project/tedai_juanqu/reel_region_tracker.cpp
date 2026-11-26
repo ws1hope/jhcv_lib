@@ -1,5 +1,7 @@
 #include "reel_region_tracker.h"
 
+#include "reel_rules.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -20,63 +22,51 @@ double rectCenterDistanceSq(const ReelRect &a, const ReelRect &b)
     return dx * dx + dy * dy;
 }
 
-int signOf(double v)
+// 线段相交测试：p1->p2 与 p3->p4 是否有交点（含端点接触/共线重叠）。
+bool segmentsIntersect(const ReelPointD &p1, const ReelPointD &p2,
+                       const ReelPointD &p3, const ReelPointD &p4)
 {
-    return (v > 0.0) - (v < 0.0);
+    auto orient = [](const ReelPointD &a, const ReelPointD &b,
+                     const ReelPointD &c) {
+        const double v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        const double eps = 1e-9;
+        if (v > eps) return 1;
+        if (v < -eps) return -1;
+        return 0;
+    };
+    auto onSegment = [](const ReelPointD &a, const ReelPointD &b,
+                        const ReelPointD &c) {
+        // c 与 a->b 共线时，判断 c 是否落在 [a,b] 的包围盒内
+        return std::min(a.x, b.x) - 1e-9 <= c.x &&
+               c.x <= std::max(a.x, b.x) + 1e-9 &&
+               std::min(a.y, b.y) - 1e-9 <= c.y &&
+               c.y <= std::max(a.y, b.y) + 1e-9;
+    };
+    const int o1 = orient(p1, p2, p3);
+    const int o2 = orient(p1, p2, p4);
+    const int o3 = orient(p3, p4, p1);
+    const int o4 = orient(p3, p4, p2);
+    if (o1 != o2 && o3 != o4) return true;
+    if (o1 == 0 && onSegment(p1, p2, p3)) return true;
+    if (o2 == 0 && onSegment(p1, p2, p4)) return true;
+    if (o3 == 0 && onSegment(p3, p4, p1)) return true;
+    if (o4 == 0 && onSegment(p3, p4, p2)) return true;
+    return false;
 }
 
-// 在原始检测框里找离 ref 中心最近的框（限距）。用于"刚离开区域仍可见"的
-// 单帧红框标记，不做轨迹续跟。
-const ReelRect *findNearbyRawBox(const ReelRect &ref,
-                                 const std::vector<ReelRect> &raw_boxes,
-                                 double radius_px)
+// 离开判定：上一帧中心->本帧中心线段与出口感应线段有交点，且本帧中心
+// 已出区域多边形（poly 为空时退化为只看跨线）。穿越方向由"当前点在区外"
+// 隐含保证，无需再判侧别。
+bool leavingHit(const ReelRect &prev, const ReelRect &cur,
+                const ReelEventGate &gate,
+                const std::vector<ReelPointD> &poly)
 {
-    const ReelRect *best = nullptr;
-    double best_d2 = radius_px * radius_px;
-    for (const auto &r : raw_boxes) {
-        double d2 = rectCenterDistanceSq(ref, r);
-        if (d2 <= best_d2) {
-            best_d2 = d2;
-            best = &r;
-        }
-    }
-    return best;
-}
-
-// 离开判定（跨线检测）：匹配成功的运动线段 prev->cur 是否从 qishi 一侧
-// 向外跨过出口感应线 gate_a->gate_b。交点须落在感应线段范围内；
-// prev 恰好压线时允许继续向外跨出（s1 != 外侧且 s2 在外侧）。
-bool crossingExitGate(const ReelRect &prev, const ReelRect &cur,
-                      const ReelEventGate &gate)
-{
-    const double ax = (double)gate.gate_a.x;
-    const double ay = (double)gate.gate_a.y;
-    const double gx = (double)gate.gate_b.x - ax;
-    const double gy = (double)gate.gate_b.y - ay;
-    if (std::abs(gx) < 1e-9 && std::abs(gy) < 1e-9) return false;
-
-    // d = cross(g, P-A)：P 相对感应线的侧别
-    const double d1 =
-        gx * ((double)prev.y - ay) - gy * ((double)prev.x - ax);
-    const double d2 =
-        gx * ((double)cur.y - ay) - gy * ((double)cur.x - ax);
-    const double dref = gx * ((double)gate.qishi.y - ay) -
-                        gy * ((double)gate.qishi.x - ax);
-    const int s1 = signOf(d1);
-    const int s2 = signOf(d2);
-    const int sref = signOf(dref);
-    if (sref == 0) return false;
-    if (s1 == sref && s2 == 0) return false;  // 恰好压线，尚未跨出
-    if (s1 == -sref || s2 != -sref) return false;  // 方向不对或未跨线
-
-    // 交点沿感应线的参数 s 须在 [0,1] 内（denom!=0 由 d1/d2 异号保证）
-    const double mx = (double)cur.x - (double)prev.x;
-    const double my = (double)cur.y - (double)prev.y;
-    const double denom = gx * my - gy * mx;
-    if (std::abs(denom) < 1e-9) return false;
-    const double s =
-        (((double)prev.x - ax) * my - ((double)prev.y - ay) * mx) / denom;
-    return s >= 0.0 && s <= 1.0;
+    if (!gate.has_gate) return false;
+    if (isPointInPolygon({(double)cur.x, (double)cur.y}, poly)) return false;
+    return segmentsIntersect({(double)prev.x, (double)prev.y},
+                             {(double)cur.x, (double)cur.y},
+                             {(double)gate.gate_a.x, (double)gate.gate_a.y},
+                             {(double)gate.gate_b.x, (double)gate.gate_b.y});
 }
 
 } // namespace
@@ -139,6 +129,7 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
     if (baseline) {
         st.tracks.clear();
         st.reported.clear();
+        st.left_reported.clear();
         for (const auto &box : boxes) {
             st.tracks.push_back(Track{box, 0});
         }
@@ -154,6 +145,31 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
     //    卷刚出 ROI 仍在画面内时，只有出界框能延续轨迹并触发跨线离开。
     const double match_r2 =
         (double)config_.match_radius_px * (double)config_.match_radius_px;
+    // 区域多边形（leave 的"本帧中心已出区域"判定用）
+    std::vector<ReelPointD> region_poly;
+    region_poly.reserve(gate.contour.size());
+    for (const auto &p : gate.contour) {
+        region_poly.push_back({(double)p.x, (double)p.y});
+    }
+    // 发一条 leave 事件 + 记录位置缓存 + 触发帧红框
+    auto fireLeave = [&](const ReelRect &cur_box) {
+        ReelEnterEvent ev;
+        ev.event_id = makeReelEventId();
+        ev.type = "leave";
+        ev.camera_id = camera_id;
+        ev.roi_id = roi_id;
+        ev.liuzhi_id = liuzhi_id;
+        ev.x = cur_box.x;
+        ev.y = cur_box.y;
+        ev.width = cur_box.width;
+        ev.height = cur_box.height;
+        if (events) events->push_back(ev);
+        st.left_reported.push_back(Reported{cur_box.x, cur_box.y, st.seq});
+        if (debug) {
+            debug->left_count++;
+            debug->left_visible.push_back(cur_box);
+        }
+    };
     std::vector<bool> box_used(boxes.size(), false);
     std::vector<bool> raw_used(raw_boxes.size(), false);
     std::vector<Track> next_tracks;
@@ -171,49 +187,25 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
                 best_raw = -1;
             }
         }
-        // 出界框只用于未发 leave 轨迹的跨线离开判定；已发 leave 的轨迹
-        // 维持原语义（区域匹配每帧红框 / 丢失首帧就近出界红框一次）
-        if (!track.fired_leave) {
-            for (size_t i = 0; i < raw_boxes.size(); i++) {
-                if (raw_used[i]) continue;
-                double d2 = rectCenterDistanceSq(track.box, raw_boxes[i]);
-                if (d2 <= best_d2) {
-                    best_d2 = d2;
-                    best_raw = (int)i;
-                    best = -1;
-                }
+        for (size_t i = 0; i < raw_boxes.size(); i++) {
+            if (raw_used[i]) continue;
+            double d2 = rectCenterDistanceSq(track.box, raw_boxes[i]);
+            if (d2 <= best_d2) {
+                best_d2 = d2;
+                best_raw = (int)i;
+                best = -1;
             }
         }
         if (best >= 0) {
             const ReelRect prev_box = track.box;
             const ReelRect &cur_box = boxes[best];
 
-            // 离开判定：运动线段向外跨过出口感应线，每条轨迹最多 1 条 leave
-            bool crossed_now = false;
-            if (gate.has_gate && !track.fired_leave &&
-                crossingExitGate(prev_box, cur_box, gate)) {
-                crossed_now = true;
-                track.fired_leave = true;
-                ReelEnterEvent ev;
-                ev.event_id = makeReelEventId();
-                ev.type = "leave";
-                ev.camera_id = camera_id;
-                ev.roi_id = roi_id;
-                ev.liuzhi_id = liuzhi_id;
-                ev.x = cur_box.x;
-                ev.y = cur_box.y;
-                ev.width = cur_box.width;
-                ev.height = cur_box.height;
-                if (events) events->push_back(ev);
-            }
-
-            // 已报离开且仍被跟踪到的卷：交给上层在结果图画红框
-            if (track.fired_leave) {
-                if (debug) {
-                    debug->left_count++;
-                    debug->left_visible.push_back(cur_box);
-                }
-            }
+            // 离开判定：上一帧中心->本帧中心线段跨过出口感应线，且本帧
+            // 中心已出区域多边形 -> 发 1 条 leave 并丢弃轨迹（每卷只发一次）。
+            // 区域框的中心按构造在多边形内，生产配置下此处通常不触发；
+            // contour 未配置时退化为纯跨线判定。
+            bool crossed_now = leavingHit(prev_box, cur_box, gate, region_poly);
+            if (crossed_now) fireLeave(cur_box);
 
             // 运动线段（调试可视化：上一帧->本帧中心）
             if (debug) {
@@ -226,42 +218,25 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
                 debug->motion.push_back(seg);
             }
 
+            box_used[best] = true;
+            matched_count++;
+            if (crossed_now) {
+                // leave 已发，轨迹使命结束：不保留，防止串到后面的卷
+                continue;
+            }
             track.box = cur_box;
             track.missed = 0;
-            box_used[best] = true;
             next_tracks.push_back(track);
-            matched_count++;
         } else if (best_raw >= 0) {
-            // 出界框匹配：卷刚出 ROI 但仍被检测到。运动线段向外跨过出口
-            // 感应线 -> 发 1 条 leave，并在本帧画红框（红框即本帧出界定位框）
+            // 出界框匹配：卷刚出 ROI 但仍被检测到。上一帧中心->本帧中心
+            // 线段跨过出口感应线 -> 发 1 条 leave 并丢弃轨迹；未跨线按
+            // 丢帧处理，轨迹保持原位，防止被出界框劫持。
             const ReelRect prev_box = track.box;
             const ReelRect &cur_box = raw_boxes[best_raw];
             raw_used[best_raw] = true;
 
-            bool crossed_now = false;
-            if (gate.has_gate && crossingExitGate(prev_box, cur_box, gate)) {
-                crossed_now = true;
-                track.fired_leave = true;
-                ReelEnterEvent ev;
-                ev.event_id = makeReelEventId();
-                ev.type = "leave";
-                ev.camera_id = camera_id;
-                ev.roi_id = roi_id;
-                ev.liuzhi_id = liuzhi_id;
-                ev.x = cur_box.x;
-                ev.y = cur_box.y;
-                ev.width = cur_box.width;
-                ev.height = cur_box.height;
-                if (events) events->push_back(ev);
-            }
-
-            // leave 触发帧：本帧出界定位框交给上层画红框
-            if (crossed_now) {
-                if (debug) {
-                    debug->left_count++;
-                    debug->left_visible.push_back(cur_box);
-                }
-            }
+            bool crossed_now = leavingHit(prev_box, cur_box, gate, region_poly);
+            if (crossed_now) fireLeave(cur_box);
 
             // 运动线段（调试可视化：上一帧->本帧中心）
             if (debug) {
@@ -274,33 +249,13 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
                 debug->motion.push_back(seg);
             }
 
-            if (crossed_now) {
-                // 触发离开：以出界框续跟（本轨迹已 fired，后续只走区域
-                // 匹配红框 / 丢失首帧红框的原语义）
-                track.box = cur_box;
-                track.missed = 0;
-                next_tracks.push_back(track);
-            } else {
-                // 未跨线（从非出口边出去或邻近无关卷）：不发事件，
-                // 轨迹保持原位按丢帧处理，防止被出界框劫持
+            if (!crossed_now) {
                 track.missed++;
                 if (track.missed <= config_.max_missed)
                     next_tracks.push_back(track);
             }
         } else {
-            // 出界标记（仅首次丢失时）：只针对已发 leave 的卷（离开事件
-            // 的跟踪延续）。上一帧还在区域内、本帧区域框里找不到，但
-            // 原始检测里仍就近可见（raw 池已由 pipeline 过滤为"中心在
-            // 区域多边形外"的框）-> 本帧画一次红框，不续跟
-            if (debug && track.fired_leave && track.missed == 0 &&
-                !raw_boxes.empty()) {
-                const ReelRect *raw_hit = findNearbyRawBox(
-                    track.box, raw_boxes, (double)config_.match_radius_px);
-                if (raw_hit != nullptr) {
-                    debug->left_count++;
-                    debug->left_visible.push_back(*raw_hit);
-                }
-            }
+            // 丢帧：轨迹保持原位，连续 max_missed 次未匹配后淘汰
             track.missed++;
             if (track.missed <= config_.max_missed) next_tracks.push_back(track);
         }
@@ -311,13 +266,19 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
         debug->new_count = (int)boxes.size() - matched_count;
     }
 
-    // 2) 淘汰过期的"已上报位置"缓存
+    // 2) 淘汰过期的"已上报位置"与"最近 leave 位置"缓存
     st.reported.erase(
         std::remove_if(st.reported.begin(), st.reported.end(),
                        [&](const Reported &r) {
                            return st.seq - r.seq > config_.dedup_frames;
                        }),
         st.reported.end());
+    st.left_reported.erase(
+        std::remove_if(st.left_reported.begin(), st.left_reported.end(),
+                       [&](const Reported &r) {
+                           return st.seq - r.seq > config_.dedup_frames;
+                       }),
+        st.left_reported.end());
 
     // 3) 新卷：去重缓存过滤 + 入口判定，选离 qishi 最近的一个
     int best_new = -1;
@@ -396,11 +357,28 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
         }
     }
 
-    // 5) 新出现的框全部纳入轨迹（避免下一帧重复判定为"进入"）
+    // 5) 新出现的框纳入轨迹；但落在最近 leave 位置附近的框不建轨迹：
+    //    那是刚离开的卷中心抖回区内，防止同一卷二次发 leave
     for (size_t i = 0; i < boxes.size(); i++) {
-        if (!box_used[i]) {
-            next_tracks.push_back(Track{boxes[i], 0});
+        if (box_used[i]) continue;
+        const ReelRect &box = boxes[i];
+        bool near_left = false;
+        for (const auto &r : st.left_reported) {
+            double dx = (double)box.x - (double)r.x;
+            double dy = (double)box.y - (double)r.y;
+            if (dx * dx + dy * dy <= match_r2) {
+                near_left = true;
+                break;
+            }
         }
+        if (near_left) {
+            if (debug) {
+                debug->dup_count++;
+                debug->duplicated.push_back(box);
+            }
+            continue;
+        }
+        next_tracks.push_back(Track{box, 0});
     }
     st.tracks.swap(next_tracks);
 }

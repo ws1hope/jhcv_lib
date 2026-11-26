@@ -15,9 +15,6 @@ using json = nlohmann::json;
 
 namespace JHDeepCore {
 
-// 分类模型输出该类名时，按 NG 上报（与目标检测无结果一致：detail_state=NG、result=""）
-static const std::string kNgClassName = "x";
-
 class FeigangcaoServicePrivate {
 public:
     explicit FeigangcaoServicePrivate(const std::string& config_path)
@@ -115,8 +112,8 @@ public:
 private:
     // 单图处理，返回 all_results 数组中的一项：
     //   state_flag   - 图像解析是否成功 OK/NG
-    //   detail_state - 识别是否成功 OK/NG（解析失败、无结果或分类为 NG 类别时为 NG）
-    //   result       - 分类结果（class_name），失败或无结果为 ""
+    //   detail_state - 识别是否成功 OK/NG（解析失败或 OCR 无识别结果时为 NG）
+    //   result       - OCR 识别文本，失败或无结果为 ""
     //   picture_path - 结果图保存路径
     json buildResult(const std::string& picture_path,
                      const std::string& station_id,
@@ -140,11 +137,11 @@ private:
         Pipeline::FeigangcaoPipelineResult pr = pipeline_->process(src_img, station_id, verbose);
         total_inference_ms += pr.inference_time_ms;
 
-        if (!pr.result.empty() && pr.result != kNgClassName) {
+        if (!pr.result.empty()) {
             item["detail_state"] = "OK";
             item["result"] = pr.result;
         } else {
-            // 无结果或分类为 NG 类别（"x"）时，与目标检测结果为空时一致：detail_state=NG、result=""
+            // OCR 无识别结果（空文本，或平均字符置信度低于阈值被过滤）时：detail_state=NG、result=""
             item["detail_state"] = "NG";
             item["result"] = "";
         }
@@ -170,7 +167,7 @@ private:
             cv::imwrite(save_path, src_img);
         }
 
-        // 保存定位框裁剪图，以及分类结果图（按类别自动建文件夹）
+        // 保存定位框裁剪图，以及 OCR 输入裁剪图
         if (!pr.det_crop.empty()) {
             size_t pos = picture_path.find_last_of("\\/");
             std::string dir = (pos == std::string::npos) ? "." : picture_path.substr(0, pos);
@@ -191,41 +188,20 @@ private:
             }
             fout << "detect crop saved: " << det_path << std::endl;
 
-            // 2) 分类结果图，按类别名建子文件夹
-            std::string cls_name = pr.result.empty() ? "NG" : pr.result;
-            std::string cls_folder = config_.cls_crop_dir.empty()
-                ? dir + "\\results\\station_" + station_id + "\\classify\\" + cls_name
-                : config_.cls_crop_dir + "\\" + cls_name;
-            std::string cls_path = verbose ? "feigangcao_classify_" + cls_name + ".jpg"
-                                           : cls_folder + "\\" + name;
+            // 2) OCR 输入裁剪图（不再按类别建子文件夹）
+            std::string ocr_folder = config_.ocr_crop_dir.empty()
+                ? dir + "\\results\\station_" + station_id + "\\ocr"
+                : config_.ocr_crop_dir + "\\station_" + station_id;
+            std::string ocr_path = verbose ? "feigangcao_ocr_crop.jpg"
+                                           : ocr_folder + "\\" + name;
             if (!verbose) {
-                FileHelper::ensureDirectoryExists(cls_folder);
+                FileHelper::ensureDirectoryExists(ocr_folder);
             }
-            cv::imwrite(cls_path, pr.det_crop);
+            cv::imwrite(ocr_path, pr.det_crop);
             if (verbose) {
-                std::cout << "[INFO] Classify image saved: " << cls_path << std::endl;
+                std::cout << "[INFO] OCR crop saved: " << ocr_path << std::endl;
             }
-            fout << "classify image saved: " << cls_path << std::endl;
-        }
-
-        // 3) 分类结果为 NG 类别（"x"）时，把原图单独存到 x_original 文件夹，便于复核
-        if (pr.result == kNgClassName) {
-            size_t pos = picture_path.find_last_of("\\/");
-            std::string dir = (pos == std::string::npos) ? "." : picture_path.substr(0, pos);
-            std::string name = (pos == std::string::npos) ? picture_path : picture_path.substr(pos + 1);
-            std::string x_folder = config_.x_image_dir.empty()
-                ? dir + "\\results\\station_" + station_id + "\\x_original"
-                : config_.x_image_dir + "\\station_" + station_id;
-            std::string x_path = verbose ? "feigangcao_x_original.jpg"
-                                         : x_folder + "\\" + name;
-            if (!verbose) {
-                FileHelper::ensureDirectoryExists(x_folder);
-            }
-            cv::imwrite(x_path, src_img);
-            if (verbose) {
-                std::cout << "[INFO] X original image saved: " << x_path << std::endl;
-            }
-            fout << "x original image saved: " << x_path << std::endl;
+            fout << "ocr image saved: " << ocr_path << std::endl;
         }
 
         item["state_flag"] = "OK";

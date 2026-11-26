@@ -144,23 +144,24 @@ struct FeigangcaoValidRoi {
     std::vector<std::array<int, 2>> points;  // >=3 点才启用
 };
 
-// feigangcao 配置：定位模型（取置信度最高的框）+ 分类模型
+// feigangcao 配置：定位模型（取置信度最高的框）+ OCR 识别模型
 struct FeigangcaoServerConfig {
     std::string host = "127.0.0.1";
     int port = 7012;
     std::string url_path = "/feigangrec";  // HTTP POST 端点
     std::string log_dir = "D:\\FeigangcaoLog";
     std::string det_crop_dir;    // 定位框裁剪图保存目录（为空则存到输入图目录 results 下）
-    std::string cls_crop_dir;    // 分类图保存目录，按类别建子文件夹（为空则存到输入图目录 results 下）
-    std::string x_image_dir;     // 分类结果为 "x" 时的原图保存目录（为空则存到输入图目录 results 下）
+    std::string ocr_crop_dir;    // OCR 输入裁剪图保存目录（为空则存到输入图目录 results 下）
     std::string det_model;       // 定位模型（目标检测）
-    std::string cls_model;       // 分类模型
-    std::string cls_label;       // 分类标签文件（可空）
+    std::string ocr_model;       // OCR 识别模型
+    std::string ocr_label;       // OCR 字典文件（必须提供，空字典会输出 "?"）
     std::string device = "cuda";
-    // 定位框置信度门槛：选出的最高置信度框低于此值时不送分类模型（0 = 不启用）
+    // 定位框置信度门槛：选出的最高置信度框低于此值时不送 OCR 模型（0 = 不启用）
     float det_conf_threshold = 0.0f;
+    // OCR 识别置信度阈值：平均字符置信度低于该值时不输出文本（默认 0.5）
+    float ocr_score_threshold = 0.5f;
     // 有效检测范围（按工位区分，station_id 匹配请求里的 station_id）：
-    // 取最高置信度框后，其中心点在对应多边形内才送分类；
+    // 取最高置信度框后，其中心点在对应多边形内才送 OCR；
     // 不配置本项或 station_id 无匹配则不做范围过滤（全局检测）。
     std::vector<FeigangcaoValidRoi> valid_rois;
 };

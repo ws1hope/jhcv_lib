@@ -1,5 +1,6 @@
 #include "feigangcao_pipeline.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 
@@ -17,8 +18,9 @@ FeigangcaoPipeline::FeigangcaoPipeline(const FeigangcaoServerConfig& config)
     detector_ = std::make_unique<Detector>(config_.det_model, "", dev_id);
     std::cout << "[OK] Feigangcao det model loaded: " << config_.det_model << std::endl;
 
-    classifier_ = std::make_unique<Classifier>(config_.cls_model, config_.cls_label, dev_id);
-    std::cout << "[OK] Feigangcao cls model loaded: " << config_.cls_model << std::endl;
+    ocr_ = std::make_unique<OCRRecognizer>(config_.ocr_model, config_.ocr_label,
+                                           dev_id, "", config_.ocr_score_threshold);
+    std::cout << "[OK] Feigangcao ocr model loaded: " << config_.ocr_model << std::endl;
 
     warmup();
 }
@@ -111,13 +113,13 @@ FeigangcaoPipelineResult FeigangcaoPipeline::process(const cv::Mat& image,
     result.roi = roi;
     result.det_confidence = sel.confidence;
 
-    // 置信度门槛：低于配置阈值时不送分类模型，直接返回（结果图画框并标注 LOW CONF）
+    // 置信度门槛：低于配置阈值时不送 OCR 模型，直接返回（结果图画框并标注 LOW CONF）
     if (sel.confidence < config_.det_conf_threshold) {
         result.low_confidence = true;
         if (verbose) {
             std::cout << "  det conf=" << sel.confidence
                       << " < threshold=" << config_.det_conf_threshold
-                      << ", skip classification" << std::endl;
+                      << ", skip ocr" << std::endl;
         }
         auto t_skip = std::chrono::high_resolution_clock::now();
         result.inference_time_ms = std::chrono::duration<double, std::milli>(t_skip - t0).count();
@@ -130,7 +132,7 @@ FeigangcaoPipelineResult FeigangcaoPipeline::process(const cv::Mat& image,
                   << "," << roi.width << "," << roi.height << ")" << std::endl;
     }
 
-    // ---- 分类模型：定位框裁剪送检 ----
+    // ---- OCR 识别模型：定位框裁剪送检 ----
     cv::Mat crop = image(roi).clone();
     if (crop.channels() == 1) {
         cv::Mat crop_bgr;
@@ -139,21 +141,21 @@ FeigangcaoPipelineResult FeigangcaoPipeline::process(const cv::Mat& image,
     }
     result.det_crop = crop.clone();
 
-    std::vector<cv::Mat> cls_imgs = {crop};
-    std::vector<ClassificationResult> cls_results;
-    classifier_->process(cls_imgs, cls_results);
+    std::vector<cv::Mat> ocr_imgs = {crop};
+    std::vector<OCRResult> ocr_results;
+    ocr_->process(ocr_imgs, ocr_results);
 
     auto t1 = std::chrono::high_resolution_clock::now();
     result.inference_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    if (!cls_results.empty()) {
-        result.result = cls_results[0].class_name;
-        result.cls_confidence = cls_results[0].confidence;
+    if (!ocr_results.empty() && !ocr_results[0].boxes.empty()) {
+        result.result = ocr_results[0].boxes[0].text;
+        result.ocr_confidence = ocr_results[0].boxes[0].confidence;
     }
 
     if (verbose) {
-        std::cout << "  cls result=" << result.result
-                  << " conf=" << result.cls_confidence << std::endl;
+        std::cout << "  ocr result=" << result.result
+                  << " conf=" << result.ocr_confidence << std::endl;
     }
 
     result.annotated_image = createAnnotatedImage(image, result);
@@ -171,28 +173,46 @@ cv::Mat FeigangcaoPipeline::createAnnotatedImage(
         cv::polylines(annotated, active_roi_poly_, true, cv::Scalar(255, 0, 0), 4);
     }
 
-    // 无检测框中心点落在有效检测范围内而跳过分类：图上标注
+    // 无检测框中心点落在有效检测范围内而跳过 OCR：图上标注
     if (result.out_of_roi) {
         cv::putText(annotated, "OUT OF ROI", cv::Point(10, 60),
                     cv::FONT_HERSHEY_SIMPLEX, 2.0, cv::Scalar(255, 0, 0), 5);
     }
 
-    // 定位框置信度低于阈值而跳过分类：图上标注（与 OUT OF ROI 互斥）
+    // 定位框置信度低于阈值而跳过 OCR：图上标注（与 OUT OF ROI 互斥）
     if (result.low_confidence) {
         cv::putText(annotated, "LOW CONF", cv::Point(10, 60),
                     cv::FONT_HERSHEY_SIMPLEX, 2.0, cv::Scalar(0, 0, 255), 5);
     }
 
-    // 定位框：绿色，左上角写置信度
+    // 定位框：绿色，左上角写定位置信度，右上角写 OCR 识别置信度（便于现场调阈值）
     if (result.detected) {
         cv::rectangle(annotated, result.roi, cv::Scalar(0, 255, 0), 4);
-        std::string label = cv::format("%.2f", result.det_confidence);
-        cv::putText(annotated, label,
+
+        std::string det_label = cv::format("det:%.2f", result.det_confidence);
+        int baseline = 0;
+        cv::Size det_size = cv::getTextSize(det_label, cv::FONT_HERSHEY_SIMPLEX, 1.2, 3, &baseline);
+        cv::putText(annotated, det_label,
                     cv::Point(result.roi.x, result.roi.y - 8),
                     cv::FONT_HERSHEY_SIMPLEX, 1.2, cv::Scalar(0, 255, 0), 3);
+
+        // OCR 置信度右对齐画在定位框右上角（未送 OCR 时不画）；
+        // 框太窄放不下两个标签时，OCR 标签上移一行避免重叠
+        if (!result.low_confidence) {
+            std::string ocr_label = cv::format("ocr:%.2f", result.ocr_confidence);
+            cv::Size ocr_size = cv::getTextSize(ocr_label, cv::FONT_HERSHEY_SIMPLEX, 1.2, 3, &baseline);
+            int ocr_x = std::max(result.roi.x + result.roi.width - ocr_size.width, 0);
+            int ocr_y = std::max(result.roi.y - 8, ocr_size.height);
+            if (result.roi.width < det_size.width + ocr_size.width) {
+                ocr_y -= det_size.height + 12;
+            }
+            cv::putText(annotated, ocr_label,
+                        cv::Point(ocr_x, ocr_y),
+                        cv::FONT_HERSHEY_SIMPLEX, 1.2, cv::Scalar(255, 0, 255), 3);
+        }
     }
 
-    // 最终分类结果写在原图左上角，红色字
+    // 最终 OCR 识别文本写在原图左上角，红色字
     if (!result.result.empty()) {
         cv::putText(annotated, result.result, cv::Point(10, 120),
                     cv::FONT_HERSHEY_SIMPLEX, 4.0, cv::Scalar(0, 0, 255), 8);
@@ -213,10 +233,10 @@ void FeigangcaoPipeline::warmup()
     std::cout << "[OK] Detector warmed up (10 iterations)" << std::endl;
 
     for (int i = 0; i < 10; i++) {
-        std::vector<ClassificationResult> cls_results;
-        classifier_->process(dummy, cls_results);
+        std::vector<OCRResult> ocr_results;
+        ocr_->process(dummy, ocr_results);
     }
-    std::cout << "[OK] Classifier warmed up (10 iterations)" << std::endl;
+    std::cout << "[OK] OCR model warmed up (10 iterations)" << std::endl;
 }
 
 } // namespace Pipeline

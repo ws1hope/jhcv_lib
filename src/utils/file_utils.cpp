@@ -343,19 +343,31 @@ JHDeepCore::FeigangcaoServerConfig FileHelper::loadFeigangcaoConfig(const std::s
     if (node["output"]) {
         cfg.log_dir = node["output"]["log_dir"].as<std::string>(cfg.log_dir);
         cfg.det_crop_dir = node["output"]["det_crop_dir"].as<std::string>(cfg.det_crop_dir);
-        cfg.cls_crop_dir = node["output"]["cls_crop_dir"].as<std::string>(cfg.cls_crop_dir);
-        cfg.x_image_dir = node["output"]["x_image_dir"].as<std::string>(cfg.x_image_dir);
+        cfg.ocr_crop_dir = node["output"]["ocr_crop_dir"].as<std::string>(cfg.ocr_crop_dir);
+        if (cfg.ocr_crop_dir.empty()) {
+            // 兼容旧配置键名
+            cfg.ocr_crop_dir = node["output"]["cls_crop_dir"].as<std::string>("");
+        }
     }
 
     if (node["models"]) {
         cfg.det_model = node["models"]["det_model"].as<std::string>("");
-        cfg.cls_model = node["models"]["cls_model"].as<std::string>("");
-        cfg.cls_label = node["models"]["cls_label"].as<std::string>("");
+        cfg.ocr_model = node["models"]["ocr_model"].as<std::string>("");
+        cfg.ocr_label = node["models"]["ocr_label"].as<std::string>("");
+        if (cfg.ocr_model.empty()) {
+            // 兼容旧配置键名
+            cfg.ocr_model = node["models"]["cls_model"].as<std::string>("");
+        }
+        if (cfg.ocr_label.empty()) {
+            // 兼容旧配置键名
+            cfg.ocr_label = node["models"]["cls_label"].as<std::string>("");
+        }
     }
 
     if (node["inference"]) {
         cfg.device = node["inference"]["device"].as<std::string>("cuda");
         cfg.det_conf_threshold = node["inference"]["det_conf_threshold"].as<float>(cfg.det_conf_threshold);
+        cfg.ocr_score_threshold = node["inference"]["ocr_score_threshold"].as<float>(cfg.ocr_score_threshold);
     }
 
     // 有效检测范围（按工位区分）：stations 列表（station_id + points）

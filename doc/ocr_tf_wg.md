@@ -1,0 +1,212 @@
+# 九阳喷号 OCR / 脱方 / 弯钢识别服务（`ocr_tf_wg`）接口说明
+
+> 适用服务：`ocr_tf_wg`（`POST /ocr_tf_wg`）
+> 当前版本：仅喷号 OCR 识别可用；**脱方检测、弯钢检测模型尚未就绪**，对应任务
+> 恒返回 `state_flag = "NA"`。两个检测任务**没有 `result` 字段**，检出与否直接由
+> `state_flag` 表达（上线后：`YES` 检出 / `NO` 正常 / `NG` 无法判定）。
+
+## 1. 服务概述
+
+对连铸坯区域的**喷号识别、脱方检测、弯钢检测**三类任务提供统一识别入口。
+
+- 两个工位：`east_detect`（东区）、`west_detect`（西区）
+- 每个工位 3 路相机，与 3 个任务**按图像顺序一一对应**：
+
+| 顺序 | 相机 | 任务 | `state_flag` 取值 | 当前状态 |
+|---|---|---|---|---|
+| 第 1 张 | 喷号相机 | 喷号 OCR（目标检测 → 字符实例分割+角度矫正 → 方向分类 → OCR） | `OK` / `NG` | ✅ 可用 |
+| 第 2 张 | 脱方相机 | 脱方检测 | `YES` / `NO` / `NG` / `NA` | ⏳ 未就绪（恒返回 NA） |
+| 第 3 张 | 弯钢相机 | 弯钢检测 | `YES` / `NO` / `NG` / `NA` | ⏳ 未就绪（恒返回 NA） |
+
+## 2. HTTP 接口定义
+
+| 项目 | 说明 |
+|---|---|
+| 请求方法 | `POST` |
+| 请求路径 | `/ocr_tf_wg` |
+| 请求体格式 | `application/json`（UTF-8） |
+| 响应格式 | `application/json`（UTF-8） |
+| 健康检查 | `GET /ocr_tf_wg/hello`，返回 200 文本 |
+| 服务停止 | `GET /ocr_tf_wg/stop` |
+
+> 默认监听 `0.0.0.0:8095`，可在 config.yaml 的 `server` 段修改。
+
+## 3. 请求格式
+
+```json
+{
+  "station_id": "east_detect",
+  "picture_path": "F:/gbnum_data/original/refining_1/20260813/20260813102530123.jpg&F:/gbnum_data/original/refining_1/20260813/20260813102530568.jpg&F:/gbnum_data/original/refining_1/20260813/20260813102530999.jpg"
+}
+```
+
+### 3.1 请求字段说明
+
+| 字段 | 类型 | 必填 | 含义 |
+|---|---|---|---|
+| `station_id` | string | 是 | 工位编号，仅允许 `east_detect`（东区）/ `west_detect`（西区） |
+| `picture_path` | string | 是 | 待识别图像路径，多张用英文字符 `&` 拼接，**固定 3 张**，按顺序为：喷号相机图、脱方相机图、弯钢相机图 |
+
+### 3.2 请求约定
+
+- 路径分隔符 `&` 为英文字符，路径本身中的盘符、目录分隔符（`/` 或 `\`）均可。
+- 3 张图按固定顺序对应 3 个任务，**不允许调换顺序**；服务按位置取图，不做内容判别。
+- `picture_path` 不足 3 段时：已有位置的图正常处理，缺失位置的任务返回 `NG`（脱方/弯钢在功能上线前仍为 `NA`）。
+- 图像路径不存在或读取失败：该任务返回 `NG`，其 `picture_path` 字段回填请求中的原始路径，其余任务不受影响。
+
+## 4. 返回格式
+
+```json
+{
+  "station_id": "east_detect",
+  "time_cost": 356.78,
+  "ocr": {
+    "state_flag": "OK",
+    "result": "T502070832XX2672,T502070832XX2673",
+    "source_path": "F:/gbnum_data/original/refining_1/20260813/20260813102530123.jpg",
+    "picture_path": "D:\\OcrTfWg\\result\\east_detect\\20261126\\102530123_penma.jpg"
+  },
+  "tuofang": {
+    "state_flag": "NA",
+    "source_path": "F:/gbnum_data/original/refining_1/20260813/20260813102530568.jpg",
+    "picture_path": ""
+  },
+  "wangang": {
+    "state_flag": "NA",
+    "source_path": "F:/gbnum_data/original/refining_1/20260813/20260813102530999.jpg",
+    "picture_path": ""
+  }
+}
+```
+
+### 4.1 顶层字段说明
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `station_id` | string | 回显请求的工位编号；请求 JSON 无法解析时为 `""` |
+| `time_cost` | number | 本次请求总耗时（毫秒，含读图与推理），保留 2 位小数 |
+| `ocr` | object | 喷号 OCR 任务结果（含 `result` 识别文本） |
+| `tuofang` | object | 脱方检测任务结果（无 `result` 字段，检出与否看 `state_flag`） |
+| `wangang` | object | 弯钢检测任务结果（无 `result` 字段，检出与否看 `state_flag`） |
+
+### 4.2 任务节点字段说明
+
+`ocr` 节点字段：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `state_flag` | string | `OK` / `NG`，语义见 4.3 |
+| `result` | string | 识别结果文本（多断面逗号拼接）；`NG` 时为 `""` |
+| `source_path` | string | 本次任务实际使用的输入图像路径（请求中的原路径） |
+| `picture_path` | string | 标注结果图保存路径（检测框、置信度、方向标志、OCR 文本均绘制在图上）；`NG` 时回填请求原路径 |
+
+`tuofang` / `wangang` 节点字段（两者相同，**无 `result` 字段**）：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `state_flag` | string | `YES` / `NO` / `NG` / `NA`，语义见 4.3 |
+| `source_path` | string | 本次任务实际使用的输入图像路径（请求中的原路径） |
+| `picture_path` | string | 标注结果图保存路径（检出区域绘制在图上）；`NG` / `NA` 时为 `""` 或回填请求原路径 |
+
+### 4.3 `state_flag` 状态语义（按任务）
+
+**`ocr`（喷号 OCR）：**
+
+| 取值 | 含义 | 触发条件 |
+|---|---|---|
+| `OK` | 识别成功 | 图像读取成功且 OCR 有识别结果 |
+| `NG` | 识别失败 | 图像路径为空 / 读取失败 / OCR 无识别结果 |
+
+**`tuofang`（脱方检测）/ `wangang`（弯钢检测）：**
+
+| 取值 | 含义 | 触发条件 |
+|---|---|---|
+| `YES` | 检出异常 | 脱方：检出脱方坯；弯钢：检出弯曲坯（功能上线后） |
+| `NO` | 未检出 | 铸坯正常（功能上线后） |
+| `NG` | 无法判定 | 图像路径为空 / 读取失败（功能上线后） |
+| `NA` | 功能未就绪 | 模型尚未上线，当前**恒为 NA**，不作为异常告警依据 |
+
+### 4.4 `ocr.result` 文本格式
+
+- 同一张图检测到**多个断面**时，各断面 OCR 文本按原图 x 坐标从左到右排序，用英文逗号 `,` 拼接。
+- 单断面时即为该断面文本本身；无结果时 `result = ""`。
+- 文本内容为喷号字符（数字/字母），逐字符识别后按阅读顺序拼接；方向判为 180° 的断面已自动翻转矫正并反转字符顺序。
+
+## 5. 结果图绘制说明
+
+`ocr.picture_path` 指向的结果图包含：
+
+- 每个断面检测框（绿色）+ 断面序号、类别、置信度标签
+- 左上角红色大字：各断面 OCR 文本
+- 底部调试面板：各字符「方向矫正前 / 矫正后」缩略图对照、断面号、单字符 OCR 文本、方向标志（`d0`=正向 / `d180`=翻转）
+
+## 6. config.yaml 配置说明
+
+```yaml
+server:
+  service_name: "ocr_tf_wg"
+  host: "0.0.0.0"
+  port: 8095
+
+models:
+  det_model: "models/ocr_tf_wg/penma_det.onnx"        # 断面定位（目标检测）
+  char_seg_model: "models/ocr_tf_wg/char_seg.onnx"    # 字符实例分割
+  direction_cls_model: "models/ocr_tf_wg/direction_cls.onnx"  # 方向分类（0=正向, 1=翻转180°）
+  ocr_model: "models/ocr_tf_wg/ocr.onnx"              # OCR 识别
+  ocr_label: "models/ocr_tf_wg/ocr.yaml"              # OCR 字典
+  char_correction: false   # 喷号纠错（第3位固定T、第11位限定AWX），默认关
+  char_dedup: true         # 字符重复定位去重（IoU>0.6 保留高置信度框）
+  prefix_correction: true  # 多断面前10位逐位多数投票纠错
+
+inference:
+  device: "gpu"            # "gpu"/"cuda" 用 GPU，其他值用 CPU
+
+output:
+  result_dir: "D:\\OcrTfWg\\result"
+  log_dir: "D:\\OcrTfWg\\log"
+  section_crop_dir: ""     # 断面裁剪图保存目录（空=不保存）
+  char_crop_dir: ""        # 矫正后字符裁剪图保存目录（空=不保存）
+
+# 检测 ROI：工位 -> 任务 -> roiN（数量不限），两点矩形 [[x1,y1],[x2,y2]]
+# 该工位该任务未配置时整图检测；配置后仅在区域内检测，结果框坐标已映射回原图
+rois:
+  east_detect:
+    penma:
+      roi1: [[100, 200], [800, 600]]
+    tuofang:
+      roi1: [[0, 0], [1920, 1080]]
+    wangang:
+      roi1: [[0, 0], [1920, 1080]]
+  west_detect:
+    penma:
+      roi1: [[150, 250], [850, 650]]
+```
+
+### 6.1 ROI 配置要点
+
+- 层级为 **工位（east_detect / west_detect）→ 任务（penma / tuofang / wangang）→ roiN**。
+- `roiN` 为两点正矩形 `[[x1,y1],[x2,y2]]`，x/y 大小关系不敏感（自动取 min/max）。
+- 配置多个 `roiN` 时逐区域独立检测，结果按原图坐标合并。
+- `tuofang` / `wangang` 的 ROI 配置项**现在即可预置**，功能上线后直接生效，无需再改接口。
+
+## 7. 本地测试模式
+
+```text
+# HTTP 服务模式（默认）
+ocr_tf_wg.exe -c config.yaml
+
+# 本地测试（单图或目录，不走 HTTP）
+ocr_tf_wg.exe --test -c config.yaml -i image.jpg -s east_detect -o out_dir
+```
+
+- `-s` 工位号用于选择 ROI 与结果目录；`-o` 结果输出目录（默认 `ocr_tf_wg_result`）。
+- 测试模式不写服务日志；返回 JSON 与服务模式一致，`picture_path` 指向输出目录中的结果图。
+
+## 8. 联调注意事项
+
+1. **`state_flag` 判断**：调用方应以各任务节点内的 `state_flag` 为准；顶层无统一成败标志。
+2. **`ocr` 取值**：`result` 仅在 `state_flag = "OK"` 时有意义；`NG` 时 `result` 为空字符串。
+3. **`tuofang` / `wangang` 取值**：检出与否直接读 `state_flag`（`YES` 异常 / `NO` 正常）；这两个节点**没有 `result` 字段**。`NA` 表示功能未上线（现阶段恒为 NA），不应视为异常告警。
+4. **结果图路径**：`picture_path` 为服务端本地路径，软件方如需展示请通过共享目录或自行约定取图方式。
+5. **同一请求串行处理**：服务内部加互斥锁，并发请求将排队依次处理，`time_cost` 为实际处理耗时。
+6. **日志**：每次请求与识别中间结果按日写入 `log_dir`（如 `20261126@OcrTfWg.txt`），排查误识别时结合结果图与日志定位。

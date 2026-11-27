@@ -70,6 +70,9 @@ add_executable(jiuyang_bend_test ${CMAKE_CURRENT_SOURCE_DIR}/jiuyang/bend_detect
 # ========== 废钢槽 定位+分类识别服务 ==========
 add_executable(feigangcao ${CMAKE_CURRENT_SOURCE_DIR}/feigangcao/main.cpp)
 
+# ========== 九阳 喷号OCR/脱方/弯钢 识别服务 ==========
+add_executable(ocr_tf_wg ${CMAKE_CURRENT_SOURCE_DIR}/ocr_tf_wg/main.cpp)
+
 # ========== 统一设置 ==========
 set(TEST_TARGETS
     yolo_inference
@@ -106,6 +109,7 @@ set(TEST_TARGETS
     jiuyang
     jiuyang_bend_test
     feigangcao
+    ocr_tf_wg
 )
 
 foreach(TARGET ${TEST_TARGETS})
@@ -237,6 +241,14 @@ endif()
 if(MSVC)
     set_source_files_properties(
         ${CMAKE_CURRENT_SOURCE_DIR}/feigangcao/main.cpp
+        PROPERTIES COMPILE_FLAGS "/utf-8"
+    )
+endif()
+
+# ========== 九阳 喷号OCR/脱方/弯钢 识别服务 ==========
+if(MSVC)
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/ocr_tf_wg/main.cpp
         PROPERTIES COMPILE_FLAGS "/utf-8"
     )
 endif()

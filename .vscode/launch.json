@@ -1486,6 +1486,49 @@
             "preLaunchTask": "build"
         },
         {
+            // 九阳 喷号OCR/脱方/弯钢 识别 HTTP 服务（POST /ocr_tf_wg，端口 8095）
+            // 模型放 models/ocr_tf_wg/（config.yaml 相对仓库根目录）
+            "name": "ocr_tf_wg - HTTP server",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/bin/Release/ocr_tf_wg.exe",
+            "args": [
+                "-c", "test/ocr_tf_wg/config.yaml"
+            ],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                {
+                    "name": "PATH",
+                    "value": "${workspaceFolder}/build/bin/Release;G:/3thirdparty/onnxruntime-1.21.1-cuda12.8-cudnn9-sm86-sm89-sm120-win-x64/bin;G:/3thirdparty/opencv/build/x64/vc16/bin;C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin;G:/3thirdparty/tensorrt/lib;${env:PATH}"
+                }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "build"
+        },
+        {
+            // 九阳 喷号OCR 本地测试：单图/目录推理（-s east_detect/west_detect 选 ROI）
+            // 测试图放 images/ocr_tf_wg/
+            "name": "ocr_tf_wg - local test",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/bin/Release/ocr_tf_wg.exe",
+            "args": [
+                "--test",
+                "-c", "test/ocr_tf_wg/config.yaml",
+                "-i", "images/ocr_tf_wg/20261125103813.jpg",
+                "-s", "east_detect"
+            ],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                {
+                    "name": "PATH",
+                    "value": "${workspaceFolder}/build/bin/Release;G:/3thirdparty/onnxruntime-1.21.1-cuda12.8-cudnn9-sm86-sm89-sm120-win-x64/bin;G:/3thirdparty/opencv/build/x64/vc16/bin;C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin;G:/3thirdparty/tensorrt/lib;${env:PATH}"
+                }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "build"
+        },
+        {
             "name": "biaoding calibration tool",
             "type": "debugpy",
             "request": "launch",

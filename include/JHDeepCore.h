@@ -366,6 +366,29 @@ class TiangangfujianService {
     std::shared_ptr<TiangangfujianServicePrivate> m_pHandle;
 };
 
+// 九阳 喷号OCR/脱方/弯钢 识别服务：
+// 请求 {station_id, picture_path}，picture_path 按 '&' 拼 3 张图
+// （喷号相机/脱方相机/弯钢相机），返回按任务分键 {ocr, tuofang, wangang}。
+// 当前仅 ocr 可用；tuofang/wangang 恒返回 state_flag=NA，无 result 字段。
+class OcrTfWgServicePrivate;
+class OcrTfWgService {
+  public:
+    explicit OcrTfWgService(const std::string &config_path);
+    ~OcrTfWgService();
+
+    OcrTfWgService(const OcrTfWgService &) = delete;
+    OcrTfWgService &operator=(const OcrTfWgService &) = delete;
+
+    const struct OcrTfWgServerConfig &config() const;
+    std::string handleRequest(const std::string &req_body);
+    int runLocalTest(const std::string &image_path,
+                     const std::string &station_id,
+                     const std::string &out_dir = "");
+
+  private:
+    std::shared_ptr<OcrTfWgServicePrivate> m_pHandle;
+};
+
 class FeigangcaoServicePrivate;
 class FeigangcaoService {
   public:

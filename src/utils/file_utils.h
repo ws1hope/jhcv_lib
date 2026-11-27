@@ -215,9 +215,7 @@ struct FujianStationConfig {
     std::string rec_label_path;   // OCR 解码字典
     // [[x1,y1],[x2,y2]] 两点正矩形 -> x,y,w,h，按 roi1、roi2… 顺序加载
     std::vector<std::array<int, 4>> rois;
-};
-
-struct FujianServerConfig {
+};struct FujianServerConfig {
     std::string service_name = "fujian";
     std::string host = "0.0.0.0";
     int port = 8089;
@@ -227,6 +225,48 @@ struct FujianServerConfig {
     std::string char_crop_dir;    // 为空时不保存字符裁剪图
     std::string device = "cuda";
     std::vector<FujianStationConfig> stations;
+};
+
+// ocr_tf_wg 单任务 ROI 列表：roi1、roi2… [[x1,y1],[x2,y2]] 两点正矩形（数量不限）
+struct OcrTfWgTaskRoi {
+    std::vector<std::array<int, 4>> rois;
+};
+
+// ocr_tf_wg 单工位 ROI：工位 -> 任务（penma 喷号 / tuofang 脱方 / wangang 弯钢）
+struct OcrTfWgStationRoi {
+    std::string station_id;   // east_detect / west_detect
+    OcrTfWgTaskRoi penma;
+    OcrTfWgTaskRoi tuofang;
+    OcrTfWgTaskRoi wangang;
+};
+
+// ocr_tf_wg 配置：喷号 OCR（断面定位 -> 字符实例分割+角度矫正 -> 方向分类 -> OCR）
+// 脱方 / 弯钢模型未上线，服务层对应任务恒返回 NA，config 仅预留其 ROI 配置项
+struct OcrTfWgServerConfig {
+    std::string service_name = "ocr_tf_wg";
+    std::string host = "0.0.0.0";
+    int port = 8095;
+    std::string result_dir = "D:\\OcrTfWg\\result";
+    std::string log_dir = "D:\\OcrTfWg\\log";
+    std::string section_crop_dir;     // 断面框裁剪图保存目录（为空则不保存）
+    std::string char_crop_dir;        // 方向矫正后字符裁剪图保存目录（为空则不保存）
+    std::string det_model;            // 断面定位模型（目标检测）
+    std::string char_seg_model;       // 字符实例分割模型
+    std::string direction_cls_model;  // 字符方向分类模型（class_id 0=正向,1=翻转180°）
+    std::string ocr_model;            // OCR 识别模型
+    std::string ocr_label;            // OCR 字典
+    // 方向分类判为"翻转(180)"时的置信度阈值；>0 时低于该值的字符不投翻转票。0=不过滤(默认)
+    float dir_flip_conf_threshold = 0.0f;
+    // OCR 纠错开关：每段结果第 3 位固定 'T'；第 11 位限定 A/W/X，识别为其他字符（如 K）改为 'X'
+    bool char_correction = false;
+    // 字符重复定位去重开关：同一字符区域被定位为两个几乎重合的框时，保留置信度高的那个
+    bool char_dedup = true;
+    // 断面前缀投票纠错开关：检测出多个断面时，各断面 OCR 文本前 10 位逐位按多数投票统一
+    bool prefix_correction = true;
+    std::string device = "cuda";
+    // 检测区域（按工位与任务区分）：east_detect/west_detect -> penma/tuofang/wangang -> roiN；
+    // 对应工位或任务未配置时整图检测
+    std::vector<OcrTfWgStationRoi> station_rois;
 };
 
 struct ZbsltjServerConfig {
@@ -340,6 +380,8 @@ public:
     static JHDeepCore::GuokuacheServerConfig loadGuokuacheConfig(const std::string& config_path);
 
     static JHDeepCore::TiangangfujianServerConfig loadTiangangfujianConfig(const std::string& config_path);
+
+    static JHDeepCore::OcrTfWgServerConfig loadOcrTfWgConfig(const std::string& config_path);
 
     static JHDeepCore::FujianServerConfig loadFujianConfig(const std::string& config_path);
 

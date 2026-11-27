@@ -147,6 +147,7 @@ JHDeepCore::ZbhcServerConfig FileHelper::loadZbhcConfig(const std::string& confi
     if (node["inference"]) {
         cfg.device = node["inference"]["device"].as<std::string>("cuda");
         cfg.third_char_8_to_5 = node["inference"]["third_char_8_to_5"].as<bool>(false);
+        cfg.use_heat_number = node["inference"]["use_heat_number"].as<bool>(false);
     }
 
     return cfg;

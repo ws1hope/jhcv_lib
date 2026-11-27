@@ -15,7 +15,8 @@ namespace Pipeline {
 
 namespace {
 
-// 无炉号路径下：OCR 置信度低于此阈值时怀疑字符方向颠倒，翻转 180° 再识别
+// 无炉号路径兜底：两轮 >=26 前缀判向均未命中时，OCR 置信度低于此阈值则
+// 怀疑字符方向颠倒，翻转 180° 再识别
 constexpr float kLowConfFlipThr = 0.96f;
 
 // 计算字符串 a、b 的公共前缀长度
@@ -75,6 +76,15 @@ int matchCount(const std::string& a, const std::string& b)
     return c;
 }
 
+// 片段文本前两位是否均为数字且构成 >=26 的数（26/27/…/99）。
+// 无炉号路径坯料级判向用：喷号炉号以 26 起始，正向字符才易 OCR 出该前缀。
+bool startsWithGe26(const std::string& t)
+{
+    if (t.size() < 2) return false;
+    if (t[0] < '0' || t[0] > '9' || t[1] < '0' || t[1] > '9') return false;
+    return (t[0] - '0') * 10 + (t[1] - '0') >= 26;
+}
+
 struct HeatMatch { HeatTarget target; int score; int max; };
 
 // 判定片段更像 head(前6) 还是 tail(后2，作为片段前缀)：
@@ -132,11 +142,19 @@ ZbhcPipelineResult ZbhcPipeline::process(const cv::Mat& image, bool verbose,
 
     ZbhcPipelineResult result;
 
+    // 炉号纠错总开关（config.use_heat_number）：关闭时忽略传入炉号，视为未传，
+    // 整条炉号路径（定朝向/覆盖纠错/重排）退化为无炉号通用路径。
+    const std::string heat = config_.use_heat_number ? heat_number : std::string{};
+    if (verbose && !config_.use_heat_number && !heat_number.empty()) {
+        std::cout << "[DEBUG] use_heat_number=false in config, ignore heat=\""
+             << heat_number << "\"" << std::endl;
+    }
+
     // 炉号拆分：前 6 位 head + 后 2 位 tail。仅当炉号 >=8 位时启用炉号路径
-    // （用炉号匹配定朝向 + 覆盖纠错，替代不准的方向分类器）；否则不做朝向处理。
-    const bool use_heat = (heat_number.size() >= 8);
-    const std::string head = use_heat ? heat_number.substr(0, 6) : std::string{};
-    const std::string tail = use_heat ? heat_number.substr(6) : std::string{};
+    // （用炉号匹配定朝向 + 覆盖纠错，替代不准的方向分类器）。
+    const bool use_heat = (heat.size() >= 8);
+    const std::string head = use_heat ? heat.substr(0, 6) : std::string{};
+    const std::string tail = use_heat ? heat.substr(6) : std::string{};
     if (verbose && use_heat) {
         std::cout << "[DEBUG] heat split: head=\"" << head
              << "\" tail=\"" << tail << "\"" << std::endl;
@@ -374,9 +392,60 @@ const int pad_x = 30, pad_y = 5;
             // 炉号路径：原向 OCR+匹配 head/tail；不达阈值则翻转再 OCR+匹配；
             //   命中阈值(HEAD>=4, TAIL=tail.size()) -> 用炉号部位覆盖文本。
             //   两方向均不达标 -> 取匹配数较高者(并列选原向)，不覆盖。
-            // 无炉号路径：不做朝向处理，原向 OCR。
+            // 无炉号路径：坯料级两轮判向（>=26 前缀），两轮均未命中时逐片段走
+            //   低置信度翻转兜底。
+
+            // 无炉号路径：坯料级两轮判向。
+            // 第一轮：全部片段原向 OCR，任一片段文本前两位构成 >=26 的数 -> 全坯 0°；
+            // 第二轮：全部片段翻转 180° 再 OCR，任一命中 -> 全坯 180°；
+            // 两轮均未命中 -> billet_dir=-1，逐片段退回低置信度翻转兜底。
+            struct OcrPass {
+                std::string text;
+                float conf = 0.f;
+                cv::Mat img;   // 该轮实际送 OCR 的图（第二轮为翻转后图像）
+            };
+            int billet_dir = -1;
+            int hit_seg = -1;   // 命中 >=26 前缀的片段下标（供日志）
+            std::vector<OcrPass> pass0, pass1;
+            if (!use_heat) {
+                for (const auto& c : char_crops) {
+                    OcrPass p;
+                    runOcr(c.img_bgr, p.text, p.conf);
+                    p.img = c.img_bgr;
+                    pass0.push_back(std::move(p));
+                }
+                for (int i = 0; i < (int)pass0.size(); i++) {
+                    if (startsWithGe26(pass0[i].text)) { billet_dir = 0; hit_seg = i; break; }
+                }
+                if (billet_dir < 0) {
+                    for (const auto& c : char_crops) {
+                        OcrPass p;
+                        cv::flip(c.img_bgr, p.img, -1);
+                        runOcr(p.img, p.text, p.conf);
+                        pass1.push_back(std::move(p));
+                    }
+                    for (int i = 0; i < (int)pass1.size(); i++) {
+                        if (startsWithGe26(pass1[i].text)) { billet_dir = 180; hit_seg = i; break; }
+                    }
+                }
+                if (verbose) {
+                    std::cout << "[DEBUG]   billet[" << bi << "] no-heat dir: ";
+                    if (billet_dir == 0) {
+                        std::cout << "0 (pass1 seg#" << hit_seg
+                             << " \"" << pass0[hit_seg].text << "\" starts >=26)";
+                    } else if (billet_dir == 180) {
+                        std::cout << "180 (pass2 seg#" << hit_seg
+                             << " \"" << pass1[hit_seg].text << "\" starts >=26)";
+                    } else {
+                        std::cout << "no >=26 prefix in both passes, per-char low-conf fallback";
+                    }
+                    std::cout << std::endl;
+                }
+            }
+
             bool any_flipped = false;
-            for (auto& c : char_crops) {
+            for (size_t ci = 0; ci < char_crops.size(); ci++) {
+                auto& c = char_crops[ci];
                 int char_dir = 0;
                 std::string char_text;
                 float char_conf = 0.f;
@@ -424,17 +493,28 @@ const int pad_x = 30, pad_y = 5;
                         }
                     }
                 } else {
-                    // 无炉号：原向 OCR；置信度过低提示方向可能颠倒，
-                    // 翻转 180° 再识别，取置信度较高者（并列保留原向）
-                    runOcr(c.img_bgr, char_text, char_conf);
-                    if (char_conf < kLowConfFlipThr) {
-                        cv::Mat flipped;
-                        cv::flip(c.img_bgr, flipped, -1);
-                        std::string t1; float conf1 = 0.f;
-                        runOcr(flipped, t1, conf1);
-                        if (conf1 > char_conf) {
-                            char_dir = 180; char_text = t1; char_conf = conf1;
-                            ocr_in = flipped; any_flipped = true;
+                    // 无炉号：按坯料级两轮判向结果取对应轮次 OCR 结果；
+                    // 两轮均未命中 >=26 前缀时退回逐片段低置信度翻转兜底
+                    if (billet_dir == 0 || billet_dir == 180) {
+                        const OcrPass& p = (billet_dir == 180) ? pass1[ci] : pass0[ci];
+                        char_dir = billet_dir;
+                        char_text = p.text;
+                        char_conf = p.conf;
+                        ocr_in = p.img;
+                        if (billet_dir == 180) any_flipped = true;
+                    } else {
+                        // 兜底：原向 OCR；置信度过低提示方向可能颠倒，
+                        // 翻转 180° 再识别，取置信度较高者（并列保留原向）
+                        runOcr(c.img_bgr, char_text, char_conf);
+                        if (char_conf < kLowConfFlipThr) {
+                            cv::Mat flipped;
+                            cv::flip(c.img_bgr, flipped, -1);
+                            std::string t1; float conf1 = 0.f;
+                            runOcr(flipped, t1, conf1);
+                            if (conf1 > char_conf) {
+                                char_dir = 180; char_text = t1; char_conf = conf1;
+                                ocr_in = flipped; any_flipped = true;
+                            }
                         }
                     }
                 }
@@ -480,8 +560,8 @@ const int pad_x = 30, pad_y = 5;
                 std::reverse(billet_result.chars.begin(), billet_result.chars.end());
             }
 
-            // 依据 heat_number 重排字符片段顺序，使拼接结果前缀尽量匹配炉号；
-            // heat_number 为空时 bestOrderByHeat 退化为原始 y 顺序
+            // 依据炉号重排字符片段顺序，使拼接结果前缀尽量匹配炉号；
+            // 炉号被 config 关闭或为空时 bestOrderByHeat 退化为原始 y 顺序
             std::vector<std::string> seg_texts;
             seg_texts.reserve(billet_result.chars.size());
             std::string yorder;
@@ -489,7 +569,7 @@ const int pad_x = 30, pad_y = 5;
                 seg_texts.push_back(ch.ocr_text);
                 yorder += ch.ocr_text;
             }
-            std::vector<int> best_order = bestOrderByHeat(seg_texts, heat_number);
+            std::vector<int> best_order = bestOrderByHeat(seg_texts, heat);
 
             std::vector<BilletCharInfo> reordered;
             reordered.reserve(best_order.size());
@@ -501,10 +581,10 @@ const int pad_x = 30, pad_y = 5;
             billet_result.chars = std::move(reordered);
             billet_result.ocr_text = billet_ocr;
 
-            if (verbose && !heat_number.empty() && billet_ocr != yorder) {
+            if (verbose && !heat.empty() && billet_ocr != yorder) {
                 std::cout << "[DEBUG]   billet[" << bi << "] y-order=\"" << yorder
                      << "\" -> heat-ordered=\"" << billet_ocr
-                     << "\" (heat=\"" << heat_number << "\")" << std::endl;
+                     << "\" (heat=\"" << heat << "\")" << std::endl;
             }
 
             // 最终保障：强制 6 位片段在前、5 位片段在后(按 ocr_text 长度降序稳定排序，

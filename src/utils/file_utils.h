@@ -78,6 +78,9 @@ struct ZbhcServerConfig {
     std::string device = "cuda";
     // 最终识别串第 3 位(index 2)识别为 '8' 时改为 '5'（false 默认关闭）
     bool third_char_8_to_5 = false;
+    // 炉号纠错总开关：HTTP 传入 >=8 位 heat_number 时用于字符定朝向 + 覆盖纠错 + 片段重排
+    // （false 默认关闭，忽略 heat_number，走无炉号通用路径）
+    bool use_heat_number = false;
 };
 
 struct LuqianServerConfig {

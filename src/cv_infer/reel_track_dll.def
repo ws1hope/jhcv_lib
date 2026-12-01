@@ -9,6 +9,7 @@ EXPORTS
     MV_SDK_GetLastReelIdValue
     MV_SDK_PopReelBirthEvent
     MV_SDK_PopReelLeaveEvent
+    MV_SDK_GetReelPositions
     MV_SDK_HealthCheck
     MV_SDK_ReelCount_Init_test_id
     MV_SDK_ReelLocation_Detect_test_id

@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <set>
 
 typedef unsigned char byte;
 
@@ -47,6 +48,11 @@ int main(int argc, char *argv[])
     printf("sizeof(reelBoxMatch)=%zu\n", sizeof(reelBoxMatch));
     printf("sizeof(InputParams)=%zu\n", sizeof(InputParamsReelExportTargetTrack));
     printf("sizeof(OutputResult)=%zu\n", sizeof(OutputResultReelExportTargetTrack));
+    printf("sizeof(ReelPositionEvent)=%zu (expect 48)\n",
+           sizeof(ReelPositionEvent));
+
+    std::set<long long> prev_position_ids;
+    bool position_continuity_ok = true;
 
     for (int frame = 0; frame < 2; frame++) {
         // 注意：Detect_2 会在 3 通道输入缓冲区上原地绘制（旧行为），
@@ -111,6 +117,28 @@ int main(int argc, char *argv[])
                    leave_evt.leave_time_ms);
         }
 
+        // Per-frame position snapshot: every entry must keep the reel_id it
+        // was born with (number inheritance across frames).
+        ReelPositionEvent positions[32];
+        int pos_count = MV_SDK_GetReelPositions(positions, 32);
+        printf("  positions=%d\n", pos_count);
+        std::set<long long> current_ids;
+        for (int i = 0; i < pos_count; i++) {
+            const ReelPositionEvent &p = positions[i];
+            printf("  position[%d]: reel_id=%lld order=%d station=%d "
+                   "region=%d center=(%d,%d) size=%dx%d time_ms=%lld\n",
+                   i, p.reel_id, p.order_number, p.station_number, p.region,
+                   p.x, p.y, p.width, p.height, p.time_ms);
+            current_ids.insert(p.reel_id);
+            if (!prev_position_ids.empty() &&
+                prev_position_ids.find(p.reel_id) == prev_position_ids.end()) {
+                position_continuity_ok = false;
+                printf("  [WARN] reel_id=%lld appeared without a prior birth\n",
+                       p.reel_id);
+            }
+        }
+        prev_position_ids = current_ids;
+
         if (result != NULL) {
             // 保存带标注的结果图，便于直接检查框/工位/盘卷号码的绘制效果。
             if (out.width > 0 && out.height > 0 && out.channels == 3) {
@@ -143,6 +171,8 @@ int main(int argc, char *argv[])
     char final_id[64] = {0};
     int final_len = MV_SDK_GetLastReelId(final_id, sizeof(final_id));
     printf("after Destroy: last_reel_id='%s' (len=%d)\n", final_id, final_len);
+    printf("position id continuity: %s\n",
+           position_continuity_ok ? "OK" : "BROKEN");
     printf("Destroy done\n");
-    return 0;
+    return position_continuity_ok ? 0 : 1;
 }

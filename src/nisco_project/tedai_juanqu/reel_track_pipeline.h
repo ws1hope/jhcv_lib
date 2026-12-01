@@ -36,6 +36,19 @@ struct ReelLeaveEventInfo {
     int height = 0;
 };
 
+// 盘卷位置快照的精简信息（DLL 层补时间戳后转成 C ABI 结构体 ReelPositionEvent）。
+// 每帧一份全量：存在区 + 离开区所有已带号的在跟盘卷，与输出框逐条同源。
+struct ReelPositionInfo {
+    long long reel_id = 0;    // 20261106007
+    int order_number = 0;     // 当天序号
+    int station_number = 1;   // 1 / 2
+    int region = 0;           // 0=存在区, 1=离开区
+    int x = 0;                // 本帧中心点
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
 // 盘卷出口单帧跟踪（旧 DLL `MV_SDK_ReelExportTargetTrack_Detect_2_Impl`
 // 的迁移，C# P/Invoke 直调路径的算法核心）。
 //
@@ -89,6 +102,10 @@ class ReelTrackPipeline {
     // 取走本帧产生的盘卷离开事件（取走后内部清空）。
     std::vector<ReelLeaveEventInfo> takeLeaveEvents();
 
+    // 取走本帧的位置快照（取走后内部清空）：存在区 + 离开区所有已带号的
+    // 在跟盘卷，与 output_params 的框逐条同源；DLL 层补时间戳后转成 C ABI。
+    std::vector<ReelPositionInfo> takePositions();
+
     // 最近一帧的绘制摘要（仅在标签内容变化时由 DLL 写日志）。
     const std::string& lastDrawSummary() const { return last_draw_summary_; }
 
@@ -117,6 +134,8 @@ class ReelTrackPipeline {
     std::vector<ReelLeaveEventInfo> leave_events_;  // 本帧待取走的事件
     // 盘卷出生事件（本帧待取走，DLL 层补时间戳后入队）
     std::vector<ReelBirthEventInfo> birth_events_;
+    // 盘卷位置快照（本帧全量，DLL 层补时间戳后转成 C ABI）
+    std::vector<ReelPositionInfo> positions_;
     std::string last_draw_summary_;  // 绘制摘要（标签变化时 DLL 记日志）
 };
 

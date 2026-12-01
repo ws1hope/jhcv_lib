@@ -133,6 +133,7 @@ bool ReelTrackPipeline::init(const std::string &model_path, bool use_gpu,
     reported_leave_ids_.clear();
     leave_events_.clear();
     birth_events_.clear();
+    positions_.clear();
     last_draw_summary_.clear();
     on_reel_id_assigned_ = std::move(on_reel_id_assigned);
     return true;
@@ -214,6 +215,13 @@ std::vector<ReelBirthEventInfo> ReelTrackPipeline::takeBirthEvents()
 {
     std::vector<ReelBirthEventInfo> events;
     events.swap(birth_events_);
+    return events;
+}
+
+std::vector<ReelPositionInfo> ReelTrackPipeline::takePositions()
+{
+    std::vector<ReelPositionInfo> events;
+    events.swap(positions_);
     return events;
 }
 
@@ -809,6 +817,45 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
          i < (int)boxs_leave_current.size();
          i++) {
         output_params->boxs_leave_region_current[i] = boxs_leave_current[i];
+    }
+
+    // ========== 位置快照（本帧全量：存在区 + 离开区已带号的在跟盘卷） ==========
+    // 两个列表已按 y 升序排序并按输出数量截断，快照与 output_params 逐条同源；
+    // 完整 reel_id 由序号反查。DLL 层补时间戳后转成 C ABI 快照。
+    positions_.clear();
+    for (int i = 0;
+         i < exist_region_current_frame_boxCount0 &&
+         i < (int)boxs_exist_current.size();
+         i++) {
+        const reelBoxMatch &box = boxs_exist_current[i];
+        if (box.order_number <= 0) continue;
+        ReelPositionInfo info;
+        info.reel_id = reelIdValue(box.order_number);
+        info.order_number = box.order_number;
+        info.station_number = box.station_number;
+        info.region = 0;  // 存在区
+        info.x = box.x;
+        info.y = box.y;
+        info.width = box.width;
+        info.height = box.height;
+        positions_.push_back(info);
+    }
+    for (int i = 0;
+         i < leave_region_current_frame_boxCount0 &&
+         i < (int)boxs_leave_current.size();
+         i++) {
+        const reelBoxMatch &box = boxs_leave_current[i];
+        if (box.order_number <= 0) continue;
+        ReelPositionInfo info;
+        info.reel_id = reelIdValue(box.order_number);
+        info.order_number = box.order_number;
+        info.station_number = box.station_number;
+        info.region = 1;  // 离开区
+        info.x = box.x;
+        info.y = box.y;
+        info.width = box.width;
+        info.height = box.height;
+        positions_.push_back(info);
     }
 
     return true;

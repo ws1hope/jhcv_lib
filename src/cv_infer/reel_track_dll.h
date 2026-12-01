@@ -11,6 +11,7 @@
 //   MV_SDK_GetLastReelIdValue              (same id as long long)
 //   MV_SDK_PopReelBirthEvent               (a normal reel was born)
 //   MV_SDK_PopReelLeaveEvent               (reel crossed the leave line)
+//   MV_SDK_GetReelPositions                (per-frame snapshot of tracked reels)
 //   MV_SDK_HealthCheck                     (cheap ping, no inference)
 //
 // Struct layouts MUST NOT change (C# uses LayoutKind.Sequential,
@@ -124,6 +125,23 @@ typedef struct ReelLeaveEvent {
     long long leave_time_ms;  // Unix epoch milliseconds
 } ReelLeaveEvent;
 
+// One per-frame position snapshot entry: every tracked reel that carries an
+// id (order_number > 0), exist region entries first then leave region
+// entries, sorted by center y ascending and truncated to the output counts,
+// mirroring output_params. Refilled on every successful Detect_2; read with
+// MV_SDK_GetReelPositions right after the call. See doc/reel_positions.md.
+typedef struct ReelPositionEvent {
+    long long reel_id;        // 20261106007 (YYYYMMDD + daily sequence)
+    int order_number;         // daily sequence, same value as reelBoxMatch.order_number
+    int station_number;       // 1 / 2 (0/-1 unknown in the leave region)
+    int region;               // 0 = exist region, 1 = leave region
+    int x;                    // center x on this frame
+    int y;                    // center y
+    int width;
+    int height;
+    long long time_ms;        // Unix epoch milliseconds of this frame
+} ReelPositionEvent;
+
 // Model init. Legacy contract: always returns 0; load failure only via
 // MV_SDK_GetLastError. Model path is "panjuan_best_location.onnx": resolved
 // from the process working directory first, then the host exe directory, then
@@ -183,6 +201,15 @@ REEL_TRACK_API int REEL_TRACK_STDCALL MV_SDK_PopReelBirthEvent(ReelBirthEvent* e
 // right after Detect_2; the queue holds at most 64 events and drops the
 // oldest one when full.
 REEL_TRACK_API int REEL_TRACK_STDCALL MV_SDK_PopReelLeaveEvent(ReelLeaveEvent* evt);
+
+// Copy the per-frame position snapshot (filled by the last successful
+// Detect_2) into buf; returns the number of entries written (0..20), 0 when
+// buf is NULL or max_count <= 0. Snapshot semantics: no queue and no backlog,
+// a missed call just means the next frame overwrites. Cleared by Init /
+// Destroy. Call it once per frame right after Detect_2. See
+// doc/reel_positions.md for the C# side.
+REEL_TRACK_API int REEL_TRACK_STDCALL MV_SDK_GetReelPositions(
+    ReelPositionEvent* buf, int max_count);
 
 // Cheap health check for periodic monitoring (model-alive probes). Verifies
 // the pipeline is initialized and the detector is valid; runs NO inference

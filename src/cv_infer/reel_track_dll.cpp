@@ -53,6 +53,14 @@ std::deque<ReelBirthEvent> g_birth_events;
 // ABI guard: C# declares this struct as LayoutKind.Sequential (default Pack).
 static_assert(sizeof(ReelBirthEvent) == 40,
               "ReelBirthEvent must stay 40 bytes to match the C# side");
+// Per-frame position snapshot of tracked reels (exist region first, then
+// leave region). Overwritten on every successful Detect_2; read with
+// MV_SDK_GetReelPositions. Guarded by g_mutex. Never exceeds 20 entries
+// (the pipeline caps exist/leave at 10 each).
+std::vector<ReelPositionEvent> g_positions;
+// ABI guard: C# declares this struct as LayoutKind.Sequential (default Pack).
+static_assert(sizeof(ReelPositionEvent) == 48,
+              "ReelPositionEvent must stay 48 bytes to match the C# side");
 // Last logged draw summary (only logged when it changes).
 std::string g_last_draw_summary;
 
@@ -355,6 +363,7 @@ bool InitPipelineLocked()
     // 新一轮 Init 清空离开事件队列与绘制摘要缓存
     g_leave_events.clear();
     g_birth_events.clear();
+    g_positions.clear();
     g_last_draw_summary.clear();
 
     // Restore the persisted daily sequence before the first detect: the
@@ -688,6 +697,33 @@ static unsigned char *Detect2Impl(unsigned char *inputImage, int nWidth,
         }
     }
 
+    // Per-frame position snapshot: take the pipeline's tracked reels (exist
+    // region first, then leave region) and store them for
+    // MV_SDK_GetReelPositions. Snapshot semantics: overwritten every frame.
+    {
+        std::vector<JHDeepCore::Pipeline::ReelPositionInfo> positions =
+            g_pipeline->takePositions();
+        g_positions.clear();
+        g_positions.reserve(positions.size());
+        long long now_ms = (long long)std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+        for (const auto &info : positions) {
+            ReelPositionEvent evt;
+            evt.reel_id = info.reel_id;
+            evt.order_number = info.order_number;
+            evt.station_number = info.station_number;
+            evt.region = info.region;
+            evt.x = info.x;
+            evt.y = info.y;
+            evt.width = info.width;
+            evt.height = info.height;
+            evt.time_ms = now_ms;
+            g_positions.push_back(evt);
+        }
+    }
+
     unsigned char *outputResultImage = MatToUchar(srcImage);
     if (outputResultImage == NULL) {
         WriteDebugLog("[Detect_2] MatToUchar allocation failed");
@@ -822,6 +858,7 @@ MV_SDK_ReelExportTargetTrack_Destroy(void)
         g_pipeline = nullptr;
         g_leave_events.clear();
         g_birth_events.clear();
+        g_positions.clear();
         g_last_draw_summary.clear();
         WriteDebugLog("[Destroy] pipeline released");
     } catch (...) {
@@ -889,6 +926,27 @@ MV_SDK_PopReelLeaveEvent(ReelLeaveEvent *evt)
     WriteDebugLog("[ReelEvent] pop id=" + std::to_string(evt->reel_id) +
                   " pending=" + std::to_string(g_leave_events.size()));
     return 1;
+}
+
+extern "C" REEL_TRACK_API int REEL_TRACK_STDCALL
+MV_SDK_GetReelPositions(ReelPositionEvent *buf, int max_count)
+{
+    if (buf == NULL || max_count <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_positions.empty()) return 0;
+    int count = (int)g_positions.size();
+    if (count > max_count) {
+        // Cannot happen with max_count >= 20 (the pipeline caps exist/leave
+        // at 10 each); defensive log in case the caller passes less.
+        WriteDebugLog("[ReelPos] truncated (snapshot=" +
+                      std::to_string(g_positions.size()) + ", buf=" +
+                      std::to_string(max_count) + ")");
+        count = max_count;
+    }
+    for (int i = 0; i < count; i++) {
+        buf[i] = g_positions[i];
+    }
+    return count;
 }
 
 // Health check for periodic monitoring. Intentionally runs NO inference and

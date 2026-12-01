@@ -400,14 +400,19 @@ LuqianPipelineResult LuqianPipeline::process(const cv::Mat& image, bool verbose,
         }
 
         // ===== Step 5: 方向判定（几何法为主、分类器兜底） =====
-        // 判向统一原则：最长字符片段位于其余片段上方(top-y 更小)则整体为正向，
-        // 否则为倒置，整体翻转 180°。位置比较在"水平化坐标系"进行：每个片段
-        // 绕自身 min_rect 中心按各自倾角 angle 旋转（与 Step 4 实际水平化同一
-        // 变换），把 bbox 四角重算成水平化后的轴对齐框——竖排片段由此变为横排
-        // 条，中心点在水平化前后不变。触发门槛（三片段版）：
-        //   a) 3 个分割定位框，且最大/最小框面积差 > 2000px² -> 在水平化坐标系
-        //      里用 y 位置规则判向（竖排/斜排版面同样适用）；
-        //   b) 非 3 片段场景退化为最长/最短片段长边差 >= 300 时用水平化前 bbox
+        // 位置比较在"水平化坐标系"进行：每个片段绕自身 min_rect 中心按各自倾角
+        // angle 旋转（与 Step 4 实际水平化同一变换），把 bbox 四角重算成水平化后
+        // 的轴对齐框——竖排片段由此变为横排条，中心点在水平化前后不变。
+        // 判向规则按优先级：
+        //   a) x 位置规则（优先）：正向模板长列(最长片段)在左、其余短片段位于其
+        //      右侧，倒置时短片段整体换到长列左侧。L 形版面（长列 + 另一侧上下
+        //      两个短框）中长列垂直居中，top-y 永远不是最小，y 位置规则对该版面
+        //      恒判倒置（方向不变），必须用 x 规则区分正/倒；
+        //   b) y 位置规则（x 不明确时回退）：最长片段 top-y 严格小于其余全部片段
+        //      -> 正向，否则倒置（适用于长条在上、短条居中在下的横排版面）；
+        //   c) 3 个分割定位框，且最大/最小框面积差 > 2000px² -> 在水平化坐标系
+        //      里按 a/b 判向（竖排/斜排版面同样适用）；
+        //   d) 非 3 片段场景退化为最长/最短片段长边差 >= 300 时用水平化前 bbox
         //      判定；否则用方向分类器(pm_fx_cls)逐字符投票判向，无结论时回退
         //      几何法。
         auto longEdgeOf = [](const cv::Rect& b) {
@@ -426,6 +431,42 @@ LuqianPipelineResult LuqianPipeline::process(const cv::Mat& image, bool verbose,
                 if (boxes[longest].y >= boxes[i].y) { upright = false; break; }
             }
             return !upright;
+        };
+        // x 位置规则：正向模板中长列(最长片段)在左、其余短片段位于其右侧；倒置时
+        // 短片段整体换到长列左侧。片段中心 x 不受水平化旋转影响（绕自身中心旋转）。
+        // 返回 -1=x 信号不明确（短框跨在长列两侧），0=正向，1=倒置
+        auto xSideRule = [&](const std::vector<cv::Rect>& boxes) -> int {
+            if (boxes.size() < 2) return -1;
+            int longest = 0;
+            for (int i = 1; i < (int)boxes.size(); ++i) {
+                if (longEdgeOf(boxes[i]) > longEdgeOf(boxes[longest])) longest = i;
+            }
+            const int longest_cx = boxes[longest].x + boxes[longest].width / 2;
+            constexpr int kSideMargin = 50;   // 中心 x 超出长列中心该像素数才算明确一侧
+            const int others = (int)boxes.size() - 1;
+            int on_right = 0, on_left = 0;
+            for (int i = 0; i < (int)boxes.size(); ++i) {
+                if (i == longest) continue;
+                const int cx = boxes[i].x + boxes[i].width / 2;
+                if (cx > longest_cx + kSideMargin) ++on_right;
+                else if (cx < longest_cx - kSideMargin) ++on_left;
+            }
+            if (on_right == others) return 0;   // 其余片段全在长列右侧 -> 正向
+            if (on_left == others) return 1;    // 其余片段全在长列左侧 -> 倒置
+            return -1;
+        };
+        // 组合几何判向：x 位置规则优先（L 形版面长列垂直居中，y 规则恒判倒置），
+        // x 信号不明确时回退 y 位置规则。rule_tag 记录实际生效的规则，供日志与
+        // 底部面板 basis 展示
+        auto geometricFlipped = [&](const std::vector<cv::Rect>& boxes,
+                                    std::string& rule_tag) -> bool {
+            const int x_side = xSideRule(boxes);
+            if (x_side >= 0) {
+                rule_tag = "x-side";
+                return x_side == 1;
+            }
+            rule_tag = "y-top";
+            return yRuleFlipped(boxes);
         };
         // 把片段 bbox 四角绕其水平化中心按各自 angle 旋转，得到水平化后的轴对齐
         // 框（坐标、宽高同步重算）；旋转矩阵与 Step 4 的 warpAffine 完全一致
@@ -452,7 +493,7 @@ LuqianPipelineResult LuqianPipeline::process(const cv::Mat& image, bool verbose,
             return box & cv::Rect(0, 0, target_img.cols, target_img.rows);
         };
         // 三片段且最大/最小定位框面积差 > 2000px² 时，几何信号足够突出，
-        // 用"水平化后坐标 + y 位置规则"判向
+        // 用"水平化后坐标 + x/y 位置规则"判向
         bool use_leveled_geometric = false;
         if (char_crops.size() == 3) {
             int a_max = char_crops[0].bbox_local.area();
@@ -479,6 +520,7 @@ LuqianPipelineResult LuqianPipeline::process(const cv::Mat& image, bool verbose,
         }
 
         bool any_flipped;
+        std::string rule_tag;   // 实际生效的几何判向规则(x-side/y-top)，供日志与 basis 展示
         if (direction_override >= 0) {
             any_flipped = (direction_override == 180);
             target_result.direction_source = "geometric (3-stack width)";
@@ -498,21 +540,23 @@ LuqianPipelineResult LuqianPipeline::process(const cv::Mat& image, bool verbose,
                          << std::endl;
                 }
             }
-            any_flipped = yRuleFlipped(leveled_boxes);
-            target_result.direction_source = "geometric (area gap>2000, leveled frame)";
+            any_flipped = geometricFlipped(leveled_boxes, rule_tag);
+            target_result.direction_source =
+                "geometric (area gap>2000, leveled frame, " + rule_tag + ")";
             if (verbose) {
                 std::cout << "[DEBUG]   target[" << di << "] direction: " << (any_flipped ? 180 : 0)
-                     << " (geometric, area gap>2000, leveled frame)" << std::endl;
+                     << " (geometric, area gap>2000, leveled frame, " << rule_tag << ")" << std::endl;
             }
         } else if (use_geometric) {
             std::vector<cv::Rect> orig_boxes;
             orig_boxes.reserve(char_crops.size());
             for (auto& c : char_crops) orig_boxes.push_back(c.bbox_local);
-            any_flipped = yRuleFlipped(orig_boxes);
-            target_result.direction_source = "geometric (long-edge gap>=300)";
+            any_flipped = geometricFlipped(orig_boxes, rule_tag);
+            target_result.direction_source =
+                "geometric (long-edge gap>=300, " + rule_tag + ")";
             if (verbose) {
                 std::cout << "[DEBUG]   target[" << di << "] direction: " << (any_flipped ? 180 : 0)
-                     << " (geometric, long-edge gap>=300)" << std::endl;
+                     << " (geometric, long-edge gap>=300, " << rule_tag << ")" << std::endl;
             }
         } else {
             std::vector<cv::Mat> cls_imgs;
@@ -533,8 +577,9 @@ LuqianPipelineResult LuqianPipeline::process(const cv::Mat& image, bool verbose,
                 std::vector<cv::Rect> orig_boxes;
                 orig_boxes.reserve(char_crops.size());
                 for (auto& c : char_crops) orig_boxes.push_back(c.bbox_local);
-                any_flipped = yRuleFlipped(orig_boxes);
-                target_result.direction_source = "geometric fallback (model undecided)";
+                any_flipped = geometricFlipped(orig_boxes, rule_tag);
+                target_result.direction_source =
+                    "geometric fallback (model undecided, " + rule_tag + ")";
                 if (verbose) {
                     std::cout << "[DEBUG]   target[" << di << "] direction: " << (any_flipped ? 180 : 0)
                          << " (geometric fallback, classifier undecided)" << std::endl;

@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <ctime>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 
@@ -41,6 +43,44 @@ static size_t keepBestImageConfidence(json& array_result,
     array_result = json::array();
     array_result.push_back(std::move(best_item));
     return best;
+}
+
+// 路径展开：'#' 分隔多个路径，每个 token 若为目录则收集其中图片文件
+// （按扩展名过滤、文件名排序，不递归子目录），为文件时原样保留。
+// 不存在的路径原样保留，由 imread 失败走 NG 分支。HTTP 入口对非法路径
+// 使用 error_code 重载，避免抛异常。
+static std::vector<std::string> expandPicturePaths(const std::string& picture_path)
+{
+    static const char* kImageExts[] = {
+        ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"
+    };
+
+    std::vector<std::string> out;
+    for (const std::string& tok : FileHelper::splitStringByCsharp(picture_path)) {
+        if (tok.empty()) continue;
+
+        std::error_code ec;
+        if (std::filesystem::is_directory(tok, ec)) {
+            std::vector<std::string> dir_images;
+            for (const auto& entry : std::filesystem::directory_iterator(tok, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                std::string ext = entry.path().extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                for (const char* image_ext : kImageExts) {
+                    if (ext == image_ext) {
+                        dir_images.push_back(entry.path().string());
+                        break;
+                    }
+                }
+            }
+            std::sort(dir_images.begin(), dir_images.end());
+            for (auto& p : dir_images) out.push_back(std::move(p));
+        } else {
+            out.push_back(tok);
+        }
+    }
+    return out;
 }
 
 class ZbhcServicePrivate {
@@ -83,7 +123,13 @@ public:
              << " heat:" << heat_number
              << " path:" << picture_path << std::endl;
 
-        std::vector<std::string> picture_path_array = FileHelper::splitStringByCsharp(picture_path);
+        // 支持多路径（'#' 分隔）与文件夹路径：文件夹自动展开为其中的图片
+        std::vector<std::string> picture_path_array = expandPicturePaths(picture_path);
+        if (picture_path_array.empty()) {
+            // 保底：路径为空/无法解析时仍走单图分支，返回 NG 结果
+            picture_path_array.push_back(picture_path);
+        }
+        fout << "infer " << picture_path_array.size() << " image(s)" << std::endl;
 
         json array_result = json::array();
         std::vector<float> img_confs;
@@ -165,16 +211,27 @@ public:
 
     int runLocalTest(const std::string& image_path,
                       const std::string& heat_number,
-                      int station_id)
+                      int station_id,
+                      const std::string& out_dir)
     {
+        // 本地测试结果输出目录：未指定时用当前目录下的 zbhc_result/
+        std::string local_out_dir = out_dir.empty() ? "zbhc_result" : out_dir;
+        FileHelper::ensureDirectoryExists(local_out_dir);
+
         std::cout << "=== Local Test Mode ===" << std::endl;
         std::cout << "  image:   " << image_path << std::endl;
         std::cout << "  heat:    " << heat_number << std::endl;
         std::cout << "  station: " << station_id << std::endl;
         std::cout << "  device:  " << config_.device << std::endl;
+        std::cout << "  out_dir: " << local_out_dir << std::endl;
         std::cout << std::endl;
 
-        std::vector<std::string> picture_path_array = FileHelper::splitStringByCsharp(image_path);
+        // 支持多路径（'#' 分隔）与文件夹路径：文件夹自动展开为其中的图片
+        std::vector<std::string> picture_path_array = expandPicturePaths(image_path);
+        if (picture_path_array.empty()) {
+            picture_path_array.push_back(image_path);
+        }
+        std::cout << "[INFO] infer " << picture_path_array.size() << " image(s)" << std::endl;
 
         auto start = std::chrono::high_resolution_clock::now();
         json array_result = json::array();
@@ -216,7 +273,11 @@ public:
             array_result.push_back(item);
 
             if (!pipeline_result.annotated_image.empty()) {
-                std::string save_path = "zbhc_result_" + std::to_string(pic_number) + ".jpg";
+                // 结果图按原图文件名区分，多图测试不互相覆盖
+                std::string stem = std::filesystem::path(
+                    picture_path_array[pic_number]).stem().string();
+                if (stem.empty()) stem = "result";
+                std::string save_path = local_out_dir + "/" + stem + "_result.jpg";
                 cv::imwrite(save_path, pipeline_result.annotated_image);
                 std::cout << "[INFO] Annotated image saved: " << save_path << std::endl;
             }
@@ -245,7 +306,12 @@ public:
         std::cout << root_all.dump(2) << std::endl;
         std::cout << "total time: " << total_ms << " ms" << std::endl;
 
-        return 0;
+        // rec_state_flag=NG（读图失败或无识别结果）返回 1，便于批量测试汇总
+        bool any_ng = false;
+        for (const auto& item : array_result) {
+            if (item.value("rec_state_flag", "NG") == "NG") any_ng = true;
+        }
+        return any_ng ? 1 : 0;
     }
 
     // 保存每个字符的方向矫正后裁剪图（OCR 输入）到 char_crop_dir，扁平命名：
@@ -295,9 +361,10 @@ std::string ZbhcService::handleRequest(const std::string& req_body)
 
 int ZbhcService::runLocalTest(const std::string& image_path,
                                const std::string& heat_number,
-                               int station_id)
+                               int station_id,
+                               const std::string& out_dir)
 {
-    return m_pHandle->runLocalTest(image_path, heat_number, station_id);
+    return m_pHandle->runLocalTest(image_path, heat_number, station_id, out_dir);
 }
 
 } // namespace JHDeepCore

@@ -19,25 +19,32 @@ inference:
   enable_classify: false
   # 分阶段调试日志开关（默认 false）：置 true 时在 log_dir 下额外写
   # tedai_debug_YYYYMMDD.jsonl（每相机每请求一行），用于跨帧归因目标丢失。
-  debug_log_enable: false
+  debug_log_enable: true
 
 # 盘卷进入区域事件（HTTP 响应 events 字段）
+# enter 判定按 entry_mode 二选一：
+#   cross  = 入口圈轨迹跨线（卷从区域外滚过 qishi 所在边进入区域内时上报）
+#   appear = 区域内出现卷即报（下卷工位：卷吊装/交接进入区域，无跨边过程）
+# 同一卷持续可见只报一次（与停留时长无关），卷消失后新卷正常报。
 events:
   enable: true            # 总开关
   draw_debug: true        # 在结果图上绘制进入状态与判定信息
-  entry_radius_px: 120    # 到 qishi 的距离阈值
-  dedup_frames: 5         # 已上报位置缓存的请求数
-  track_timeout_ms: 5000  # 相机超过该时长未参与请求则重建基线
+  entry_mode: cross       # 进入判定模式：cross / appear；cameras 里可按相机覆盖
+  entry_radius_px: 120    # 入口圈半径（qishi 到圈边，px）；cameras 里可按相机覆盖
+  dedup_frames: 5         # leave 位置缓存的请求数
+  track_timeout_ms: 5000  # 相机超过该时长未参与请求则重建基线（enter 链不受影响）
   match_radius_px: 150    # 跨请求连续性匹配阈值
   max_missed: 2           # 连续未匹配多少次后淘汰轨迹
 
 # 每相机一个专属检测模型（与旧服务 model_path_panjuan_count_2 按下标对应）
 # 本地单模型冒烟测试：6 个相机统一用 det.onnx（正式部署时改回各自专属模型）
+# cameras 里可单独配置 entry_mode / entry_radius_px 覆盖全局默认（不写则用全局值）
 cameras:
   - camera_id: 0
     det_model: models/tedai_juanqu/det.onnx
   - camera_id: 1
     det_model: models/tedai_juanqu/det.onnx
+    entry_radius_px: 100
   - camera_id: 2
     det_model: models/tedai_juanqu/det.onnx
   - camera_id: 3
@@ -46,3 +53,4 @@ cameras:
     det_model: models/tedai_juanqu/det.onnx
   - camera_id: 5
     det_model: models/tedai_juanqu/det.onnx
+    entry_mode: appear    # 下卷工位：卷出现在输送线外区域即报 enter

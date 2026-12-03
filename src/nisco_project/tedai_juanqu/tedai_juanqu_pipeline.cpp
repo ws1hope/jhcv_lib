@@ -76,14 +76,16 @@ void drawInfoPanel(cv::Mat &img, const std::vector<std::string> &lines,
 
 // 在结果图上标注进入判定：qishi/zhongzhi 轴线、半径圆、上报/未上报的框与信息面板。
 // panel_slot 用于同一相机标注多个区域时信息面板向上堆叠。
+// entry_mode 与绘制用半径由调用方按相机解析（appear 模式不画入口圈）。
 void drawEnterDebug(cv::Mat &img, int camera_id, const ReelEnterDebug &dbg,
-                    int entry_radius_px, int panel_slot = 0)
+                    const std::string &entry_mode, int entry_radius_px,
+                    int panel_slot = 0)
 {
+    const bool appear = (entry_mode == "appear");
     const cv::Scalar kAxisColor(255, 0, 255);    // 品红：轴线
     const cv::Scalar kQishiColor(0, 0, 255);     // 红：起点
     const cv::Scalar kZhongzhiColor(255, 0, 0);  // 蓝：终点
     const cv::Scalar kEnterColor(0, 255, 0);     // 绿：本次上报
-    const cv::Scalar kRejectColor(150, 150, 150);
     const cv::Scalar kDupColor(0, 255, 255);
     const cv::Scalar kLeftColor(0, 0, 255);      // 红：已离开仍可见的卷
     const cv::Scalar kGateColor(255, 255, 0);    // 青：出口感应线
@@ -100,7 +102,9 @@ void drawEnterDebug(cv::Mat &img, int camera_id, const ReelEnterDebug &dbg,
         cv::Point q(dbg.gate.qishi.x, dbg.gate.qishi.y);
         cv::Point z(dbg.gate.zhongzhi.x, dbg.gate.zhongzhi.y);
         drawDashedLine(img, q, z, kAxisColor, 2);
-        cv::circle(img, q, entry_radius_px, kAxisColor, 1, cv::LINE_AA);
+        if (!appear) {
+            cv::circle(img, q, entry_radius_px, kAxisColor, 1, cv::LINE_AA);
+        }
         cv::circle(img, q, 6, kQishiColor, cv::FILLED, cv::LINE_AA);
         cv::circle(img, z, 6, kZhongzhiColor, cv::FILLED, cv::LINE_AA);
         cv::putText(img, "qishi", q + cv::Point(8, -8), cv::FONT_HERSHEY_DUPLEX,
@@ -145,17 +149,17 @@ void drawEnterDebug(cv::Mat &img, int camera_id, const ReelEnterDebug &dbg,
         cv::putText(img, "dup", cv::Point(box.x - box.width / 2, box.y - box.height / 2 - 4),
                     cv::FONT_HERSHEY_DUPLEX, 0.5, kDupColor, 1, cv::LINE_AA);
     }
-    for (const auto &box : dbg.rejected) {
-        drawBox(box, kRejectColor, 1);
-        cv::putText(img, "no-enter",
-                    cv::Point(box.x - box.width / 2, box.y - box.height / 2 - 4),
-                    cv::FONT_HERSHEY_DUPLEX, 0.5, kRejectColor, 1, cv::LINE_AA);
-    }
 
     if (dbg.has_event) {
         drawBox(dbg.box, kEnterColor, 3);
-        std::string rule = (dbg.rule == ReelEnterDebug::RULE_DIST) ? "dist"
-                                                                   : "fallback";
+        std::string rule;
+        if (dbg.rule == ReelEnterDebug::RULE_APPEAR) {
+            rule = "appear";
+        } else if (dbg.rule == ReelEnterDebug::RULE_CIRCLE) {
+            rule = "circle";
+        } else {
+            rule = "cross";
+        }
         std::string label =
             "ENTER d=" + fmtFixed(dbg.distance, 0) + " rule=" + rule;
         cv::putText(img, label,
@@ -168,11 +172,17 @@ void drawEnterDebug(cv::Mat &img, int camera_id, const ReelEnterDebug &dbg,
     if (dbg.baseline) {
         status = "enter=NO (baseline)";
     } else if (dbg.has_event) {
-        std::string rule = (dbg.rule == ReelEnterDebug::RULE_DIST) ? "dist"
-                                                                   : "fallback";
+        std::string rule;
+        if (dbg.rule == ReelEnterDebug::RULE_APPEAR) {
+            rule = "appear";
+        } else if (dbg.rule == ReelEnterDebug::RULE_CIRCLE) {
+            rule = "circle";
+        } else {
+            rule = "cross";
+        }
         status = "enter=YES rule=" + rule + " d=" + fmtFixed(dbg.distance, 0);
     } else {
-        status = "enter=NO (no candidate)";
+        status = appear ? "enter=NO (not appeared)" : "enter=NO (no crossing)";
     }
 
     std::vector<std::string> lines;
@@ -182,6 +192,7 @@ void drawEnterDebug(cv::Mat &img, int camera_id, const ReelEnterDebug &dbg,
                     std::to_string(dbg.dup_count) + " left=" +
                     std::to_string(dbg.left_count));
     lines.push_back(status);
+    lines.push_back(appear ? "mode=appear" : "mode=cross");
     if (dbg.gate.has_axis) {
         lines.push_back("qishi=(" + std::to_string(dbg.gate.qishi.x) + "," +
                         std::to_string(dbg.gate.qishi.y) + ")  zhongzhi=(" +
@@ -374,60 +385,84 @@ void TedaiJuanquPipeline::updateEnterEvents(int camera_id,
             gate.qishi = roi.qishi_zhongzhi_points[0];
             gate.zhongzhi = roi.qishi_zhongzhi_points[1];
 
-            // 出口感应线：取与 zhongzhi 共线（近似）的 contour_points 边——
-            // 现场标定 zhongzhi 压在出口边上，这条边本身就是离开判定边界。
+            // contour 边上找与标定点最近的一条边（qishi -> 入口感应线，
+            // zhongzhi -> 出口感应线）。现场标定起终点压在对应边上，
             // 垂距超过 100px 时告警（标定可能有问题），仍取最近边兜底。
             const size_t n = roi.contour_points.size();
             if (n >= 3) {
-                double best_dist = -1.0;
-                size_t best_i = 0;
-                for (size_t i = 0; i < n; i++) {
-                    const ReelPoint &p1 = roi.contour_points[i];
-                    const ReelPoint &p2 = roi.contour_points[(i + 1) % n];
-                    const double ex = (double)p2.x - (double)p1.x;
-                    const double ey = (double)p2.y - (double)p1.y;
-                    const double len2 = ex * ex + ey * ey;
-                    if (len2 < 1e-6) continue;
-                    double t = ((double)gate.zhongzhi.x - (double)p1.x) * ex +
-                               ((double)gate.zhongzhi.y - (double)p1.y) * ey;
-                    t /= len2;
-                    t = std::max(0.0, std::min(1.0, t));
-                    const double cx = (double)p1.x + t * ex;
-                    const double cy = (double)p1.y + t * ey;
-                    const double ddx = (double)gate.zhongzhi.x - cx;
-                    const double ddy = (double)gate.zhongzhi.y - cy;
-                    const double dist = std::sqrt(ddx * ddx + ddy * ddy);
-                    if (best_dist < 0.0 || dist < best_dist) {
-                        best_dist = dist;
-                        best_i = i;
+                auto nearestEdge = [&](const ReelPoint &anchor, ReelPoint *ea,
+                                       ReelPoint *eb) {
+                    double best_dist = -1.0;
+                    size_t best_i = 0;
+                    for (size_t i = 0; i < n; i++) {
+                        const ReelPoint &p1 = roi.contour_points[i];
+                        const ReelPoint &p2 = roi.contour_points[(i + 1) % n];
+                        const double ex = (double)p2.x - (double)p1.x;
+                        const double ey = (double)p2.y - (double)p1.y;
+                        const double len2 = ex * ex + ey * ey;
+                        if (len2 < 1e-6) continue;
+                        double t = ((double)anchor.x - (double)p1.x) * ex +
+                                   ((double)anchor.y - (double)p1.y) * ey;
+                        t /= len2;
+                        t = std::max(0.0, std::min(1.0, t));
+                        const double cx = (double)p1.x + t * ex;
+                        const double cy = (double)p1.y + t * ey;
+                        const double ddx = (double)anchor.x - cx;
+                        const double ddy = (double)anchor.y - cy;
+                        const double dist = std::sqrt(ddx * ddx + ddy * ddy);
+                        if (best_dist < 0.0 || dist < best_dist) {
+                            best_dist = dist;
+                            best_i = i;
+                        }
                     }
-                }
-                if (best_dist >= 0.0) {
-                    if (best_dist > 100.0) {
-                        std::cerr << "[WARN] tedai_juanqu: camera " << camera_id
-                                  << " zhongzhi is " << (int)best_dist
-                                  << "px from nearest contour edge, gate "
-                                     "calibration may be wrong" << std::endl;
+                    if (best_dist >= 0.0) {
+                        if (best_dist > 100.0) {
+                            std::cerr << "[WARN] tedai_juanqu: camera "
+                                      << camera_id << " "
+                                      << (&anchor == &gate.qishi ? "qishi"
+                                                                 : "zhongzhi")
+                                      << " is " << (int)best_dist
+                                      << "px from nearest contour edge, gate "
+                                         "calibration may be wrong"
+                                      << std::endl;
+                        }
+                        const ReelPoint &p1 = roi.contour_points[best_i];
+                        const ReelPoint &p2 = roi.contour_points[(best_i + 1) % n];
+                        ea->x = p1.x;
+                        ea->y = p1.y;
+                        eb->x = p2.x;
+                        eb->y = p2.y;
                     }
-                    const ReelPoint &p1 = roi.contour_points[best_i];
-                    const ReelPoint &p2 = roi.contour_points[(best_i + 1) % n];
-                    gate.gate_a.x = p1.x;
-                    gate.gate_a.y = p1.y;
-                    gate.gate_b.x = p2.x;
-                    gate.gate_b.y = p2.y;
-                    gate.has_gate = true;
-                }
+                    return best_dist >= 0.0;
+                };
+                gate.has_gate = nearestEdge(gate.zhongzhi, &gate.gate_a, &gate.gate_b);
+                gate.has_entry_gate =
+                    nearestEdge(gate.qishi, &gate.entry_gate_a, &gate.entry_gate_b);
             }
+        }
+
+        // 该相机生效的入口圈半径：cameras 里单独配置了 entry_radius_px 用之，
+        // 否则回退到 events.entry_radius_px 全局默认
+        int entry_radius = config_.events.entry_radius_px;
+        // 该相机生效的进入判定模式：cross=入口圈轨迹跨线（默认）；
+        // appear=区域内出现卷即报（下卷工位）
+        std::string entry_mode = config_.events.entry_mode;
+        for (const auto &cam : config_.cameras) {
+            if (cam.camera_id != camera_id) continue;
+            if (cam.entry_radius_px > 0) entry_radius = cam.entry_radius_px;
+            if (!cam.entry_mode.empty()) entry_mode = cam.entry_mode;
+            break;
         }
 
         ReelEnterDebug debug;
         enter_tracker_.update(camera_id, roi_id, roi.liuzhi_id, boxes, gate,
-                              now_ms, &last_events_, &debug, raw_exited);
+                              now_ms, &last_events_, &debug, raw_exited,
+                              entry_mode, entry_radius);
 
         if (config_.events.draw_debug) {
             // cam4 两个区域各画一份标注，信息面板按序号上移避免重叠
-            drawEnterDebug(src, camera_id, debug,
-                           config_.events.entry_radius_px, (int)r);
+            drawEnterDebug(src, camera_id, debug, entry_mode, entry_radius,
+                           (int)r);
         }
     }
 }
@@ -716,7 +751,9 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
 
     // 三区域判定（testPoint 为框中心点）
     std::vector<ReelRect> inside_rects, outside_rects, collect_rects;
-    for (const auto &obj : vec_obj) {
+    std::vector<char> obj_assigned(vec_obj.size(), 0);  // 是否归入了某个区域列表
+    for (size_t oi = 0; oi < vec_obj.size(); oi++) {
+        const auto &obj = vec_obj[oi];
         ReelRect box;
         box.x = obj.rect.x;
         box.y = obj.rect.y;
@@ -729,12 +766,14 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
         if (inside_poly.size() >= 3 && isPointInPolygon(test_point, inside_poly)) {
             if (obj.classid == 0) {
                 inside_rects.push_back(box);
+                obj_assigned[oi] = 1;
             }
         }
         if (outside_poly.size() >= 3 && isPointInPolygon(test_point, outside_poly)) {
             if (camera_id == 4) {
                 if (obj.classid == 0 || obj.classid == 1) {
                     outside_rects.push_back(box);
+                    obj_assigned[oi] = 1;
                 }
             } else if (camera_id == 5) {
                 // 针对误检：正常盘卷 + 面积 > 50000；分类开关开启时额外要求分类结果为 2
@@ -744,18 +783,22 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
                 }
                 if (keep) {
                     outside_rects.push_back(box);
+                    obj_assigned[oi] = 1;
                 }
             } else {
                 outside_rects.push_back(box);
+                obj_assigned[oi] = 1;
             }
         }
         if (collect_poly.size() >= 3 && isPointInPolygon(test_point, collect_poly)) {
             if (camera_id == 5) {
                 if (obj.classid == 2) {
                     collect_rects.push_back(box);
+                    obj_assigned[oi] = 1;
                 }
             } else {
                 collect_rects.push_back(box);
+                obj_assigned[oi] = 1;
             }
         }
     }
@@ -885,6 +928,33 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
         cv::putText(src, class_string, cv::Point(box.x + 5, box.y - 10),
                     cv::FONT_HERSHEY_DUPLEX, 1, cv::Scalar(0, 0, 0), 2, 0);
     }
+
+    // 调试：未被任何区域收录的原始检测框画橙色框（raw），用于区分
+    // "检测没出框"还是"检测到了但逻辑/过滤没触发"；标签附置信度。
+    // 覆盖：中心在红线区域外仍在滚近的卷、区域内的异常卷、camera5 被
+    // 面积/分类过滤掉的框等。
+    if (config_.events.draw_debug) {
+        const cv::Scalar kRawColor(0, 165, 255);  // 橙：未参与判定的原始检测
+        for (size_t oi = 0; oi < vec_obj.size(); oi++) {
+            if (obj_assigned[oi]) continue;
+            const auto &obj = vec_obj[oi];
+            cv::Rect r(obj.rect.x - obj.rect.width / 2,
+                       obj.rect.y - obj.rect.height / 2,
+                       obj.rect.width, obj.rect.height);
+            cv::rectangle(src, r, kRawColor, 2);
+            std::string label = cv::format("raw %.2f", obj.prob);
+            int base = 0;
+            cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_DUPLEX, 0.5,
+                                          1, &base);
+            cv::Rect tr(r.x, r.y - ts.height - 10, ts.width + 8,
+                        ts.height + 8);
+            cv::rectangle(src, tr, kRawColor, cv::FILLED);
+            cv::putText(src, label, cv::Point(tr.x + 4, tr.y + ts.height + 2),
+                        cv::FONT_HERSHEY_DUPLEX, 0.5, cv::Scalar(0, 0, 0), 1,
+                        cv::LINE_AA);
+        }
+    }
+
     auto t_draw1 = std::chrono::high_resolution_clock::now();
     st.post_draw_ms =
         std::chrono::duration<double, std::milli>(t_draw1 - t_draw0).count();

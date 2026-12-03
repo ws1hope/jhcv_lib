@@ -289,14 +289,21 @@ struct ZbsltjServerConfig {
 struct TedaiJuanquCameraConfig {
     int camera_id = 0;
     std::string det_model;
+    // 该相机生效的入口圈半径（qishi 到圈边距离，px）。<=0 表示未配置，
+    // 回退到 events.entry_radius_px 全局默认
+    int entry_radius_px = -1;
+    // 该相机进入判定模式：cross=入口圈轨迹跨线（默认）；appear=区域内出现
+    // 卷即报 enter（下卷工位，卷无跨边过程）。空串回退到 events.entry_mode
+    std::string entry_mode;
 };
 
 // tedai_juanqu 盘卷进入区域事件（HTTP events）配置
 struct TedaiJuanquEventConfig {
     bool enable = true;          // 总开关
     bool draw_debug = true;      // 在结果图上绘制进入状态与判定信息
-    int entry_radius_px = 120;   // 到 qishi 的距离阈值
-    int dedup_frames = 5;        // 已上报位置缓存的请求数
+    int entry_radius_px = 120;   // 入口圈半径（qishi 到圈边，px）；cameras 里可按相机覆盖
+    std::string entry_mode = "cross";  // 进入判定模式：cross=跨线进入；appear=区域内出现卷即报
+    int dedup_frames = 5;        // leave 位置缓存的请求数
     int track_timeout_ms = 5000; // 相机超过该时长未参与请求则重建基线
     int match_radius_px = 150;   // 跨请求连续性匹配阈值
     int max_missed = 2;          // 轨迹连续未匹配多少次后淘汰

@@ -195,6 +195,16 @@ static int runSequenceTest(JHDeepCore::TedaiJuanquService &service,
                 }
             }
         }
+        // 进入/离开事件逐条打印（回放排查用）
+        if (!resp.is_discarded() && resp.contains("events")) {
+            for (const auto &ev : resp["events"]) {
+                std::cout << " | event " << ev.value("type", std::string("?"))
+                          << " cam" << ev.value("camera_id", -1)
+                          << " " << ev.value("roi_id", std::string("?"))
+                          << " center=(" << ev.value("x", -1) << ","
+                          << ev.value("y", -1) << ")";
+            }
+        }
         std::cout << std::endl;
         idx++;
     }

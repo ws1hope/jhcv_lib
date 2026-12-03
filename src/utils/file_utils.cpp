@@ -590,6 +590,8 @@ JHDeepCore::TedaiJuanquServerConfig FileHelper::loadTedaiJuanquConfig(const std:
             JHDeepCore::TedaiJuanquCameraConfig cc;
             cc.camera_id = cam["camera_id"].as<int>(0);
             cc.det_model = cam["det_model"].as<std::string>("");
+            cc.entry_radius_px = cam["entry_radius_px"].as<int>(-1);
+            cc.entry_mode = cam["entry_mode"].as<std::string>("");
             cfg.cameras.push_back(cc);
         }
     }
@@ -599,6 +601,7 @@ JHDeepCore::TedaiJuanquServerConfig FileHelper::loadTedaiJuanquConfig(const std:
         cfg.events.enable = ev["enable"].as<bool>(cfg.events.enable);
         cfg.events.draw_debug = ev["draw_debug"].as<bool>(cfg.events.draw_debug);
         cfg.events.entry_radius_px = ev["entry_radius_px"].as<int>(cfg.events.entry_radius_px);
+        cfg.events.entry_mode = ev["entry_mode"].as<std::string>(cfg.events.entry_mode);
         cfg.events.dedup_frames = ev["dedup_frames"].as<int>(cfg.events.dedup_frames);
         cfg.events.track_timeout_ms =
             ev["track_timeout_ms"].as<int>(cfg.events.track_timeout_ms);

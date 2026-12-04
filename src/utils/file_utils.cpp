@@ -214,6 +214,10 @@ JHDeepCore::XintiangangServerConfig FileHelper::loadXintiangangConfig(const std:
 
     if (node["inference"]) {
         cfg.device = node["inference"]["device"].as<std::string>("cuda");
+        cfg.ocr_score_threshold =
+            node["inference"]["ocr_score_threshold"].as<float>(cfg.ocr_score_threshold);
+        cfg.min_rec_chars =
+            node["inference"]["min_rec_chars"].as<int>(cfg.min_rec_chars);
     }
 
     return cfg;

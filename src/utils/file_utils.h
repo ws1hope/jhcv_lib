@@ -113,6 +113,11 @@ struct XintiangangServerConfig {
     std::string ocr_label;       // OCR 字典
     std::string direction_cls_model;  // 字符方向分类模型（class_id 0=正向,1=翻转180°）；为空则不启用
     std::string device = "cuda";
+    // OCR 识别置信度阈值：整框平均字符置信度低于该值的框不输出文本（默认 0.5）
+    float ocr_score_threshold = 0.5f;
+    // 有效识别的最少数字位数：OCR 拼接结果数字个数少于该值时按未检测出目标
+    // 处理（rec_state_flag=NG、all_results=""、不画框、不存裁剪图）；<=0 关闭检查
+    int min_rec_chars = 4;
 };
 
 // 单个工位的有效检测范围：station_id -> N 点多边形顶点（图像坐标）

@@ -101,8 +101,12 @@ public:
         std::cout << root.dump(2) << std::endl;
         std::cout << "total time: " << total_ms << " ms" << std::endl;
 
-        // 读取失败（图片不存在/不可解码）返回 1，便于批量测试汇总
-        return (root.value("read_picture_flag", "") == "NG") ? 1 : 0;
+        // 读取失败（图片不存在/不可解码）或无有效识别结果（OCR 为空/数字位数
+        // 不足 min_rec_chars）返回 1，便于批量测试汇总
+        return (root.value("read_picture_flag", "") == "NG" ||
+                root.value("rec_state_flag", "") == "NG")
+                   ? 1
+                   : 0;
     }
 
 private:
@@ -196,6 +200,8 @@ private:
         } else {
             root["rec_state_flag"] = "NG";
             root["all_results"] = "";
+            fout << "no valid target (ocr empty or digits < min_rec_chars)"
+                 << std::endl;
         }
 
         root["picture_path"] = save_path;

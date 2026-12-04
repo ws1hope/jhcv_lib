@@ -1,6 +1,7 @@
 #include "xintiangang_pipeline.h"
 
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 
 #include <opencv2/imgcodecs.hpp>
@@ -25,7 +26,8 @@ XintiangangPipeline::XintiangangPipeline(const XintiangangServerConfig& config)
         std::cout << "[INFO] Xintiangang direction cls model not configured, skip direction classification" << std::endl;
     }
 
-    ocr_ = std::make_unique<OCRRecognizer>(config_.ocr_model, config_.ocr_label, dev_id);
+    ocr_ = std::make_unique<OCRRecognizer>(config_.ocr_model, config_.ocr_label, dev_id,
+                                           "", config_.ocr_score_threshold);
     std::cout << "[OK] Xintiangang OCR model loaded: " << config_.ocr_model << std::endl;
 
     warmup();
@@ -98,18 +100,60 @@ XintiangangPipelineResult XintiangangPipeline::process(const cv::Mat& image, boo
             }
         }
 
-        std::vector<cv::Mat> ocr_imgs = {ocr_in};
-        std::vector<OCRResult> ocr_results;
-        ocr_->process(ocr_imgs, ocr_results);
-        OCRResult ocr_result = ocr_results.empty() ? OCRResult{} : ocr_results[0];
+        // 单图 OCR：拼接非空文本，置信度取各输出框平均字符置信度的最小值
+        //（保守值，与文本拼接结果对应；无输出时置信度为 0）
+        auto runOcr = [&](const cv::Mat& img) -> std::pair<std::string, float> {
+            std::vector<cv::Mat> imgs = {img};
+            std::vector<OCRResult> results;
+            ocr_->process(imgs, results);
+            OCRResult r = results.empty() ? OCRResult{} : results[0];
+            std::string t;
+            float conf = 0.0f;
+            bool has = false;
+            for (const auto& box : r.boxes) {
+                if (box.text.empty()) continue;
+                t += box.text;
+                conf = has ? std::min(conf, box.confidence) : box.confidence;
+                has = true;
+            }
+            return {t, conf};
+        };
 
-        std::string text;
-        for (const auto& box : ocr_result.boxes) {
-            if (!box.text.empty()) text += box.text;
+        auto [text, ocr_conf] = runOcr(ocr_in);
+
+        // 置信度低于阈值时反转 180° 再识别一次，取两次中置信度较高的结果
+        //（方向分类误判/未启用时的兜底：倒置文本单次识别置信度明显偏低）
+        if (ocr_conf < config_.ocr_score_threshold) {
+            cv::Mat retry_in;
+            cv::flip(ocr_in, retry_in, -1);  // 反转 180°
+            auto [retry_text, retry_conf] = runOcr(retry_in);
+            if (verbose) {
+                std::cout << "    ocr_conf " << ocr_conf << " < "
+                          << config_.ocr_score_threshold
+                          << ", retry flipped 180: \"" << retry_text
+                          << "\" conf=" << retry_conf << std::endl;
+            }
+            if (retry_conf > ocr_conf) {
+                text = retry_text;
+                ocr_conf = retry_conf;
+            }
+        }
+
+        // 取较优后置信度仍低于阈值：视为无效识别，文本置空不参与拼接与
+        // 上报（结果图仍画框与置信度便于排查）；有效文本缺失会拉低全图
+        // 数字位数，不足 min_rec_chars 时整体按未检测出目标处理
+        if (ocr_conf < config_.ocr_score_threshold) {
+            if (verbose) {
+                std::cout << "    ocr_conf " << ocr_conf << " < "
+                          << config_.ocr_score_threshold
+                          << ", discard low-confidence result" << std::endl;
+            }
+            text.clear();
         }
 
         if (verbose) {
-            std::cout << "    ocr_text=\"" << text << "\"" << std::endl;
+            std::cout << "    ocr_text=\"" << text << "\""
+                      << " ocr_conf=" << ocr_conf << std::endl;
         }
 
         XintiangangTargetResult tgt;
@@ -117,6 +161,7 @@ XintiangangPipelineResult XintiangangPipeline::process(const cv::Mat& image, boo
         tgt.class_name = d.class_name;
         tgt.confidence = d.confidence;
         tgt.ocr_text = text;
+        tgt.ocr_confidence = ocr_conf;
         result.targets.push_back(tgt);
 
         if (!text.empty()) {
@@ -125,6 +170,29 @@ XintiangangPipelineResult XintiangangPipeline::process(const cv::Mat& image, boo
     }
 
     result.all_results = all_results;
+
+    // 有效识别判定：拼接结果的数字位数少于 min_rec_chars 时按未检测出目标
+    // 处理——响应文本置空、不保存裁剪图；结果图仍画定位框与 OCR 置信度
+    // 便于排查，但不画左上角红色识别文本（min_rec_chars <= 0 关闭检查）
+    int digit_count = 0;
+    for (unsigned char c : all_results) {
+        if (std::isdigit(c)) ++digit_count;
+    }
+    if (digit_count < config_.min_rec_chars) {
+        if (verbose) {
+            std::cout << "[INFO] rec digits " << digit_count << " < "
+                      << config_.min_rec_chars
+                      << ", treated as no target: \"" << all_results << "\""
+                      << std::endl;
+        }
+        for (auto& tgt : result.targets) {
+            tgt.rec_rejected = true;
+        }
+        result.det_crops.clear();
+        all_results.clear();
+        result.all_results.clear();
+    }
+
     result.annotated_image = createAnnotatedImage(image, result.targets);
 
     return result;
@@ -140,13 +208,16 @@ cv::Mat XintiangangPipeline::createAnnotatedImage(
         const auto& t = targets[i];
         cv::rectangle(annotated, t.bbox_on_src, cv::Scalar(0, 255, 0), 2);
 
-        std::string label = cv::format("det%d %s %.2f", i + 1,
-                                       t.class_name.c_str(), t.confidence);
+        // 框标签：检测类别/置信度 + OCR 平均字符置信度（NG 目标也画，便于排查）
+        std::string label = cv::format("det%d %s %.2f ocr %.2f", i + 1,
+                                       t.class_name.c_str(), t.confidence,
+                                       t.ocr_confidence);
         cv::putText(annotated, label,
                     cv::Point(t.bbox_on_src.x, t.bbox_on_src.y - 5),
                     cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
 
-        if (!t.ocr_text.empty()) {
+        // 左上角红色识别文本：仅在识别有效时绘制，位数不足被判 NG 的目标不画
+        if (!t.rec_rejected && !t.ocr_text.empty()) {
             std::string disp = cv::format("det%d: %s", i + 1, t.ocr_text.c_str());
             cv::putText(annotated, disp, cv::Point(10, text_y),
                         cv::FONT_HERSHEY_SIMPLEX, 2.5, cv::Scalar(0, 0, 255), 6);

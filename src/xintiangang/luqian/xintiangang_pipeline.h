@@ -17,6 +17,8 @@ struct XintiangangTargetResult {
     std::string class_name;
     float confidence;
     std::string ocr_text;     // 该框内图像送 OCR 的识别结果
+    float ocr_confidence = 0.0f;  // OCR 平均字符置信度（各输出框取最小，无输出时为 0）
+    bool rec_rejected = false;    // 数字位数不足按未检测出处理：结果图仍画框与置信度，但不画红色识别文本
 };
 
 // 单图 pipeline 结果
@@ -28,7 +30,8 @@ struct XintiangangPipelineResult {
     cv::Mat annotated_image;       // 画框 + OCR 文字的结果图
 };
 
-// 目标检测 -> 框内图像送 OCR
+// 目标检测 -> 框内图像送 OCR（可选方向分类预处理；置信度低于阈值时反转
+// 180° 重识别一次取较优，仍低于阈值则视为无效识别）
 class XintiangangPipeline {
 public:
     explicit XintiangangPipeline(const XintiangangServerConfig& config);

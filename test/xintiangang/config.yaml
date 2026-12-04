@@ -9,6 +9,11 @@ models:
   direction_cls_model: "models/xintiangang/cls.onnx"
 inference:
   device: "cpu"
+  # OCR 识别置信度阈值（0~1）：整框平均字符置信度低于该值的框不输出文本
+  ocr_score_threshold: 0.5
+  # 有效识别的最少数字位数：OCR 拼接结果数字个数少于该值时按未检测出目标
+  # 处理（rec_state_flag=NG、all_results 为空、结果图不画框、不存裁剪图）
+  min_rec_chars: 4
 output:
   result_dir: "D:\\CharacterDetect\\result"
   log_dir: "D:\\CharacterDetect\\log"

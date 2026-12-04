@@ -49,8 +49,10 @@ cameras:
     det_model: models/tedai_juanqu/det.onnx
   - camera_id: 3
     det_model: models/tedai_juanqu/det.onnx
+    entry_radius_px: 100
   - camera_id: 4
     det_model: models/tedai_juanqu/det.onnx
   - camera_id: 5
     det_model: models/tedai_juanqu/det.onnx
-    entry_mode: appear    # 下卷工位：卷出现在输送线外区域即报 enter
+    # 2026-12：cam5 取消 cam3 跨相机去重后，进入判定回归 cross（与其他区域一致）；
+    # 如某工位卷为吊装放置（无跨边过程），可单独配 entry_mode: appear

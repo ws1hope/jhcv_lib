@@ -67,37 +67,6 @@ ojson rectsToJson(const std::vector<ReelRect> &rects)
     return arr;
 }
 
-ojson pointToJson(const ReelPoint &p)
-{
-    ojson j;
-    j["x"] = p.x;
-    j["y"] = p.y;
-    return j;
-}
-
-ojson dedupToJson(const ReelDedupDecision &d)
-{
-    ojson j;
-    j["evaluated"] = d.evaluated;
-    j["applied"] = d.applied;
-    j["removed_count"] = d.removed_count;
-    j["prev_camera_id"] = d.prev_camera_id;
-    j["prev_inside_count"] = d.prev_inside_count;
-    j["has_prev_inside"] = d.has_prev_inside;
-    j["has_present"] = d.has_present;
-    if (d.has_prev_inside) j["prev_last_center"] = rectToJson(d.prev_last_center);
-    if (d.has_present) j["present_first_center"] = rectToJson(d.present_first_center);
-    j["has_prev_qishi"] = d.has_prev_qishi;
-    j["has_present_qishi"] = d.has_present_qishi;
-    if (d.has_prev_qishi) j["prev_qishi_end"] = pointToJson(d.prev_qishi_end);
-    if (d.has_present_qishi) {
-        j["present_qishi_start"] = pointToJson(d.present_qishi_start);
-    }
-    j["prev_distance"] = d.prev_distance;
-    j["present_distance"] = d.present_distance;
-    return j;
-}
-
 } // namespace
 
 ReelDebugLogger::ReelDebugLogger(bool enabled, const std::string &log_dir)
@@ -150,13 +119,6 @@ void ReelDebugLogger::logCamera(const std::string &station_id, uint64_t req_inde
     assigned["outside"] = rectsToJson(diag.outside_assigned);
     assigned["collect"] = rectsToJson(diag.collect_assigned);
     j["assigned"] = assigned;
-
-    ojson dedup;
-    dedup["inside_count_before"] = diag.inside_count_before_dedup;
-    dedup["inside_count_after"] = diag.inside_count_after_dedup;
-    dedup["guolv_flag_outside"] = diag.guolv_flag_outside;
-    dedup["outside"] = dedupToJson(diag.dedup_outside);
-    j["dedup"] = dedup;
 
     ojson final_j;
     final_j["inside"] = diag.final_inside;

@@ -35,13 +35,50 @@ static void printHelp(const char *progName)
     std::cout << "  (frames_dir contains ordered subdirs, each with metadata.json + images;" << std::endl;
     std::cout << "   set debug_log_enable: true to emit tedai_debug_YYYYMMDD.jsonl)" << std::endl;
     std::cout << std::endl;
+    std::cout << "Images direct mode (site quick test, no json needed):" << std::endl;
+    std::cout << "  " << progName << " --imgs <img1> <img2> ... -c config.yaml --camera <id>" << std::endl;
+    std::cout << "  (each image = one request, processed in the given order as the" << std::endl;
+    std::cout << "   same camera; prints per-frame region counts and enter/leave events)" << std::endl;
+    std::cout << std::endl;
     std::cout << "Options:" << std::endl;
     std::cout << "  -c, --config  Path to config YAML file (default: config.yaml)" << std::endl;
     std::cout << "  --test        Run in local test mode" << std::endl;
     std::cout << "  --seq         Sequence replay mode; next arg is frames dir" << std::endl;
+    std::cout << "  --imgs        Images direct mode; following args are image paths" << std::endl;
+    std::cout << "  --camera      Camera id for --imgs mode (default 1)" << std::endl;
     std::cout << "  -m, --meta    metadata JSON file for local test" << std::endl;
     std::cout << "  -d, --dir     Image directory for local test" << std::endl;
     std::cout << "  -h, --help    Show this help" << std::endl;
+}
+
+// 逐帧结果打印：区域计数 + 进入/离开事件（seq/images 两种回放模式共用）
+static void printFrameResult(const std::string &prefix, const std::string &result)
+{
+    std::cout << prefix;
+    json resp = json::parse(result, nullptr, false);
+    if (!resp.is_discarded() && resp.contains("all_results")) {
+        for (const auto &cam : resp["all_results"]) {
+            int cid = cam.value("camera_id", -1);
+            std::cout << " | cam" << cid;
+            if (cam.contains("single_camera_results")) {
+                for (const auto &roi : cam["single_camera_results"]) {
+                    std::cout << " " << roi.value("roi_id", std::string("?")) << "="
+                              << roi.value("roi_boxCount", -1);
+                }
+            }
+        }
+    }
+    // 进入/离开事件逐条打印（回放排查用）
+    if (!resp.is_discarded() && resp.contains("events")) {
+        for (const auto &ev : resp["events"]) {
+            std::cout << " | event " << ev.value("type", std::string("?"))
+                      << " cam" << ev.value("camera_id", -1)
+                      << " " << ev.value("roi_id", std::string("?"))
+                      << " center=(" << ev.value("x", -1) << ","
+                      << ev.value("y", -1) << ")";
+        }
+    }
+    std::cout << std::endl;
 }
 
 // 读取整个文件到字符串
@@ -180,35 +217,60 @@ static int runSequenceTest(JHDeepCore::TedaiJuanquService &service,
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
                       .count();
 
-        std::cout << "[FRAME " << idx << "] " << ms << " ms";
-        json resp = json::parse(result, nullptr, false);
-        if (!resp.is_discarded() && resp.contains("all_results")) {
-            for (const auto &cam : resp["all_results"]) {
-                int cid = cam.value("camera_id", -1);
-                if (cid != 1 && cid != 2 && cid != 3) continue;
-                std::cout << " | cam" << cid;
-                if (cam.contains("single_camera_results")) {
-                    for (const auto &roi : cam["single_camera_results"]) {
-                        std::cout << " " << roi.value("roi_id", std::string("?")) << "="
-                                  << roi.value("roi_boxCount", -1);
-                    }
-                }
-            }
-        }
-        // 进入/离开事件逐条打印（回放排查用）
-        if (!resp.is_discarded() && resp.contains("events")) {
-            for (const auto &ev : resp["events"]) {
-                std::cout << " | event " << ev.value("type", std::string("?"))
-                          << " cam" << ev.value("camera_id", -1)
-                          << " " << ev.value("roi_id", std::string("?"))
-                          << " center=(" << ev.value("x", -1) << ","
-                          << ev.value("y", -1) << ")";
-            }
-        }
-        std::cout << std::endl;
+        printFrameResult("[FRAME " + std::to_string(idx) + "] " + std::to_string(ms)
+                             + " ms",
+                         result);
         idx++;
     }
     std::cout << "[INFO] sequence replay done: " << idx << " frames" << std::endl;
+    return 0;
+}
+
+// 命令行图片直测：--imgs <img1> <img2> ... --camera <id>
+// 每张图片按给定顺序作为同一相机的一次请求，跨请求轨迹链状态保留，
+// 与现场运行一致。逐帧打印区域计数与 enter/leave 事件。
+static int runImagesTest(JHDeepCore::TedaiJuanquService &service,
+                         std::vector<std::string> images, int camera_id)
+{
+    if (images.empty()) {
+        std::cerr << "[ERROR] --imgs needs at least one image file" << std::endl;
+        return 1;
+    }
+    std::sort(images.begin(), images.end());
+    std::cout << "[INFO] images mode: camera=" << camera_id
+              << " frames=" << images.size() << std::endl;
+
+    int idx = 0;
+    for (const auto &img_path : images) {
+        std::string content;
+        if (!readFileContent(img_path, content)) {
+            std::cerr << "[WARN] image not found: " << img_path << std::endl;
+            idx++;
+            continue;
+        }
+
+        json root;
+        root["station_id"] = "images_mode";
+        root["pictures_information"] = json::array(
+            {json{{"camera_id", camera_id}, {"file_key", img_path}}});
+        std::map<std::string, std::string> files;
+        files[img_path] = content;
+
+        auto start = std::chrono::high_resolution_clock::now();
+        std::string result = service.handleRequest(root.dump(), files);
+        auto end = std::chrono::high_resolution_clock::now();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
+                      .count();
+
+        std::string stem = img_path;
+        size_t slash = stem.find_last_of("/\\");
+        if (slash != std::string::npos) stem = stem.substr(slash + 1);
+        printFrameResult("[IMG " + std::to_string(idx) + "] " + stem + " "
+                             + std::to_string(ms) + " ms",
+                         result);
+        idx++;
+    }
+    std::cout << "[INFO] images replay done: " << idx << " frames" << std::endl;
     return 0;
 }
 
@@ -220,6 +282,9 @@ int main(int argc, char *argv[])
     std::string test_dir;
     bool seq_mode = false;
     std::string seq_dir;
+    bool imgs_mode = false;
+    std::vector<std::string> imgs;
+    int imgs_camera = 1;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -230,6 +295,14 @@ int main(int argc, char *argv[])
         } else if (arg == "--seq" && i + 1 < argc) {
             seq_mode = true;
             seq_dir = argv[++i];
+        } else if (arg == "--imgs") {
+            imgs_mode = true;
+            // 收集后面的图片路径，直到遇到下一个 - 开头的选项
+            while (i + 1 < argc && argv[i + 1][0] != '-') {
+                imgs.push_back(argv[++i]);
+            }
+        } else if (arg == "--camera" && i + 1 < argc) {
+            imgs_camera = atoi(argv[++i]);
         } else if ((arg == "-m" || arg == "--meta") && i + 1 < argc) {
             test_meta = argv[++i];
         } else if ((arg == "-d" || arg == "--dir") && i + 1 < argc) {
@@ -247,7 +320,7 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (!test_mode && !seq_mode) {
+    if (!test_mode && !seq_mode && !imgs_mode) {
         std::cout << "=== Tedai Juanqu HTTP Service ===" << std::endl;
     }
     std::cout << "[INFO] Config: " << config_path << std::endl;
@@ -281,6 +354,10 @@ int main(int argc, char *argv[])
 
     if (seq_mode) {
         return runSequenceTest(service, seq_dir);
+    }
+
+    if (imgs_mode) {
+        return runImagesTest(service, imgs, imgs_camera);
     }
 
     if (test_mode) {

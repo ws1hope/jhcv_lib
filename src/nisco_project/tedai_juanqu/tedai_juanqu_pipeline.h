@@ -22,7 +22,6 @@ struct ReelStepTiming {
     double classify_ms = 0;     // cam5 分类推理
     double post_assign_ms = 0;  // 多边形成图 + 点判定
     double post_sort_ms = 0;    // 排序
-    double post_dedup_ms = 0;   // 跨区域去重
     double post_draw_ms = 0;    // 绘制
     double save_ms = 0;         // 保存任务入队耗时（实际编码+写盘并发进行）
     double total_ms = 0;        // 单相机循环体总耗时
@@ -37,8 +36,8 @@ struct ReelStepTiming {
 // - camera 5 分类模型是否启用由 config.enable_classify 控制（默认关闭）：
 //   关闭时不裁剪/不推理/不显示，cam5 输送线外收录仅按 classid==0 且
 //   面积 > 50000；开启时额外要求 classify_result_id == 2。
-// - 一批帧按 camera_id 升序串行处理（camera 5 依赖 camera 3 的结果；
-//   旧服务隐式依赖请求按升序携带全部相机）。
+// - 一批帧按 camera_id 升序串行处理
+//   （2026-12 变更：取消 camera5 依赖 camera3 的跨相机去重）。
 // - 模型每相机只初始化一次（懒加载）；请求内状态全部局部化，
 //   不再有旧服务的全局 zhupiResults/inputparams_history。
 // - 2026-11 变更（下游已确认）：
@@ -96,10 +95,8 @@ class TedaiJuanquPipeline {
                            const std::vector<ReelDetObject> &raw,
                            cv::Mat &src, long long now_ms);
 
-    // cameras 1-5：检测 + 三区域判定 + 排序 + camera5 跨相机去重
+    // cameras 1-5：检测 + 三区域判定 + 排序
     void detectReelLocation(int camera_id, cv::Mat &src, const ReelRoiParams &params,
-                            const ReelCameraOutput *prev_result,
-                            const ReelRoiParams *prev_params,
                             ReelCameraOutput &out, ReelStepTiming &st,
                             ReelCameraDiagnostics &diag);
 

@@ -278,18 +278,16 @@ void ReelRegionTracker::update(int camera_id, const std::string &roi_id,
                      entry_mode, entry_radius_px, st, events, debug);
 }
 
-// 入口链逐帧推进。
+// 入口链逐帧推进（多链：每个卷一条链、各自盖戳）。
 //  位置池（区域框记 inside、出界框记 outside，一个框的中心只落在一侧）：
-//   - cross 模式：只留中心落在 qishi 半径圈内的框（线段两端在圈内由池保证）；
+//   - cross 模式：只留中心落在 qishi 半径圈内的框；
 //   - appear 模式：全部框（区域内出现即报，不限位置）。
-//  链活着时与池就近配对：
-//   - 配上：位置被管线归入区域内（区域框）且链未盖戳 -> 报 1 条 enter 并盖
-//     "已报"戳（cross/appear 同一规则，池范围不同）；
-//   - 没配上：链结束、戳取消（圈内无检测按漏检容忍 max_missed 处理）。
-//  链不活着时取池内位置作新轨迹起点：
-//   - cross：取离 qishi 最近的；起点在区域内（检测滞后兜底）-> 立即报
-//     （rule=circle），起点在区域外则等滚进区域内再报（rule=cross）；
-//   - appear：起点在区域内 -> 立即报（rule=appear），在区域外则滚进来时再报。
+//  1. 链与池一对一就近配对（距离 < match_radius_px）；"上一帧有检出"
+//     的链（missed==0）优先挑，陈旧链不抢新出现的位置；
+//  2. 配上：链未盖戳且位置在区域内 -> 报 enter 并盖该链的戳；
+//  3. 没配上的链：missed++，连续超过 max_missed 次没检出才断链释放；
+//  4. 配对后剩余的位置 -> 新建链；起点在区域内 -> 立即报（cross 用
+//     rule=circle，appear 用 rule=appear），起点在区域外 -> 滚进来时再报。
 void ReelRegionTracker::updateEntryChain(
     int camera_id, const std::string &roi_id, int liuzhi_id,
     const std::vector<ReelRect> &boxes, const std::vector<ReelRect> &raw_boxes,
@@ -304,6 +302,13 @@ void ReelRegionTracker::updateEntryChain(
     const int radius =
         entry_radius_px > 0 ? entry_radius_px : config_.entry_radius_px;
     if (!appear && radius <= 0) return;
+
+    // 单区域入口圈最多同时跟踪的卷数（实际远小于此，防御性上限）
+    const size_t kMaxChains = 8;
+    // 新建链时，与本次已配上的位置过近（疑似同一卷的重复检测）则跳过，
+    // 防止同一卷两个重叠框各建一链而重复报 enter。
+    const double kDupGuardPx = 40.0;
+    const double kDupGuardR2 = kDupGuardPx * kDupGuardPx;
 
     const double match_r2 =
         (double)config_.match_radius_px * (double)config_.match_radius_px;
@@ -330,21 +335,6 @@ void ReelRegionTracker::updateEntryChain(
         }
     }
 
-    EntryChain &chain = st.entry;
-
-    if (pool.empty()) {
-        // 漏检容忍：圈内没检出可能是漏检一帧，链保持原位、盖戳不变；
-        // 连续 max_missed 次没检出才断链释放（防止圈内偶发漏检导致重复报）
-        if (chain.alive) {
-            chain.missed++;
-            if (chain.missed > config_.max_missed) {
-                chain.alive = false;
-                chain.fired = false;
-            }
-        }
-        return;
-    }
-
     // 触发一条 enter（prev 非空时附带运动线段调试信息）
     auto fireEnter = [&](const ReelRect &box, const ReelRect *prev_box,
                          ReelEnterDebug::Rule rule) {
@@ -359,7 +349,6 @@ void ReelRegionTracker::updateEntryChain(
         ev.width = box.width;
         ev.height = box.height;
         if (events) events->push_back(ev);
-        chain.fired = true;
 
         if (debug) {
             debug->has_event = true;
@@ -369,6 +358,8 @@ void ReelRegionTracker::updateEntryChain(
             double dy = (double)box.y - (double)gate.qishi.y;
             debug->distance = std::sqrt(dx * dx + dy * dy);
             debug->event_id = ev.event_id;
+            debug->entered.push_back(box);
+            debug->entered_ids.push_back(ev.event_id);
             if (prev_box) {
                 ReelMotionSeg seg;
                 seg.from.x = prev_box->x;
@@ -381,74 +372,120 @@ void ReelRegionTracker::updateEntryChain(
         }
     };
 
-    if (chain.alive) {
-        // 与链位置就近配对
-        int best = -1;
-        double best_d2 = match_r2;
-        for (size_t i = 0; i < pool.size(); i++) {
-            double d2 = rectCenterDistanceSq(chain.last, pool[i].box);
-            if (d2 <= best_d2) {
-                best_d2 = d2;
-                best = (int)i;
+    std::vector<EntryChain> &chains = st.chains;
+
+    if (pool.empty()) {
+        // 漏检容忍：圈内没检出可能是漏检一帧，链保持原位、盖戳不变；
+        // 连续超过 max_missed 次没检出才断链释放
+        for (auto it = chains.begin(); it != chains.end();) {
+            it->missed++;
+            if (it->missed > config_.max_missed) {
+                it = chains.erase(it);
+            } else {
+                ++it;
             }
         }
-        if (best >= 0) {
-            const ReelRect prev_box = chain.last;
-            const PoolEntry &cur = pool[best];
-            chain.missed = 0;
-
-            // 统一判定：位置被管线归入区域内（区域框）且链未盖戳 -> 报。
-            // cross 模式池已按 qishi 圈过滤（两端都在圈内由池保证），
-            // 不再做边界侧别/方向判定（与管线的内外判定保持一致）。
-            if (!chain.fired && cur.inside) {
-                fireEnter(cur.box, &prev_box,
-                          appear ? ReelEnterDebug::RULE_APPEAR
-                                 : ReelEnterDebug::RULE_CROSS);
-            }
-
-            // 链推进到本帧位置
-            chain.last = cur.box;
-            return;
-        }
-        // 池里有位置但都配不上：原卷已不在（出现的是别处的新卷），立即断链
-        chain.alive = false;
-        chain.fired = false;
+        return;
     }
 
-    // 新轨迹起点
-    int best = -1;
-    if (appear) {
-        // 优先取区域内的位置（起点在内 -> 立即报；起点在外 -> 滚进来时再报）
-        for (size_t i = 0; i < pool.size(); i++) {
-            if (pool[i].inside) {
-                best = (int)i;
+    // 候选对：链 <-> 池位置（距离 < match_radius_px）
+    struct Cand {
+        double d2;
+        int chain;
+        int pool;
+        int stale;  // 0=上一帧有检出（优先），1=陈旧链
+        int missed;
+    };
+    std::vector<Cand> cands;
+    cands.reserve(chains.size() * pool.size());
+    for (size_t c = 0; c < chains.size(); c++) {
+        for (size_t p = 0; p < pool.size(); p++) {
+            double d2 = rectCenterDistanceSq(chains[c].last, pool[p].box);
+            if (d2 <= match_r2) {
+                Cand cand;
+                cand.d2 = d2;
+                cand.chain = (int)c;
+                cand.pool = (int)p;
+                cand.stale = chains[c].missed == 0 ? 0 : 1;
+                cand.missed = chains[c].missed;
+                cands.push_back(cand);
+            }
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
+        if (a.stale != b.stale) return a.stale < b.stale;
+        if (a.missed != b.missed) return a.missed < b.missed;
+        return a.d2 < b.d2;
+    });
+
+    std::vector<char> chain_matched(chains.size(), 0);
+    std::vector<char> pool_used(pool.size(), 0);
+    for (const auto &cand : cands) {
+        if (chain_matched[cand.chain] || pool_used[cand.pool]) continue;
+        EntryChain &chain = chains[cand.chain];
+        const PoolEntry &cur = pool[cand.pool];
+        const ReelRect prev_box = chain.last;
+
+        chain_matched[cand.chain] = 1;
+        pool_used[cand.pool] = 1;
+        chain.missed = 0;
+
+        // 统一判定：位置被管线归入区域内（区域框）且该链未盖戳 -> 报
+        if (!chain.fired && cur.inside) {
+            fireEnter(cur.box, &prev_box,
+                      appear ? ReelEnterDebug::RULE_APPEAR
+                             : ReelEnterDebug::RULE_CROSS);
+            chain.fired = true;
+        }
+        chain.last = cur.box;
+    }
+
+    // 没配上的链：漏检累计，超限断链释放
+    {
+        std::vector<EntryChain> next_chains;
+        next_chains.reserve(chains.size() + pool.size());
+        for (size_t c = 0; c < chains.size(); c++) {
+            if (chain_matched[c]) {
+                next_chains.push_back(chains[c]);
+            } else {
+                EntryChain chain = chains[c];
+                chain.missed++;
+                if (chain.missed <= config_.max_missed)
+                    next_chains.push_back(chain);
+            }
+        }
+        chains.swap(next_chains);
+    }
+
+    // 配对后剩余的位置 -> 新建链（每卷一条，各盖各的戳）
+    for (size_t p = 0; p < pool.size(); p++) {
+        if (pool_used[p]) continue;
+        if (chains.size() >= kMaxChains) break;
+        // 与任何现有链的当前位置过近 -> 疑似同一卷的重复检测，跳过
+        // （防止同一卷两个重叠框各建一链而重复报 enter）
+        bool near_chain = false;
+        for (const auto &ch : chains) {
+            if (rectCenterDistanceSq(ch.last, pool[p].box) <= kDupGuardR2) {
+                near_chain = true;
                 break;
             }
         }
-        if (best < 0) best = 0;
-    } else {
-        double best_d2 = 0.0;
-        const ReelRect qishi_box{gate.qishi.x, gate.qishi.y, 0, 0};
-        for (size_t i = 0; i < pool.size(); i++) {
-            double d2 = rectCenterDistanceSq(pool[i].box, qishi_box);
-            if (best < 0 || d2 < best_d2) {
-                best = (int)i;
-                best_d2 = d2;
-            }
+        if (near_chain) continue;
+
+        EntryChain chain;
+        chain.fired = false;
+        chain.missed = 0;
+        chain.last = pool[p].box;
+        if (pool[p].inside) {
+            // 起点已在区域内：cross=圈内首次检出兜底（检测滞后），
+            // appear=区域内出现卷即报
+            fireEnter(pool[p].box, nullptr,
+                      appear ? ReelEnterDebug::RULE_APPEAR
+                             : ReelEnterDebug::RULE_CIRCLE);
+            chain.fired = true;
         }
+        chains.push_back(chain);
     }
-    chain.alive = true;
-    chain.missed = 0;
-    chain.fired = false;
-    // 新轨迹起点已在区域内（管线判定）：cross=圈内首次检出兜底（检测滞后，
-    // 首帧漏检、检出时卷已滚过边界）；appear=区域内出现卷即报。
-    // 起点在区域外（滚近/交接途中）则等位置进入区域内再报。
-    if (pool[best].inside) {
-        fireEnter(pool[best].box, nullptr,
-                  appear ? ReelEnterDebug::RULE_APPEAR
-                         : ReelEnterDebug::RULE_CIRCLE);
-    }
-    chain.last = pool[best].box;
 }
 
 std::string makeReelEventId()

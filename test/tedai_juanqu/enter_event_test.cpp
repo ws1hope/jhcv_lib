@@ -33,6 +33,12 @@
 //  A4. 断档重建基线后同卷不重报
 //  A5. 链起点在区域外（出界框）-> 不报；滚进区域内 -> 报 1 条
 //  A6. appear 模式下 leave 判定不受影响
+//  A7. 两卷同帧出现在区域内 -> 各报一条
+//
+// M 系列：多卷同时在入口圈（多链模型）
+//  M1. 先入的卷已报且停留，后一卷滚入 -> 两卷各报一次
+//  M2. 两个卷同时滚入（同一请求）-> 各报一条
+//  M3. 同一卷的重复重叠框 -> 只报一条
 
 #include "reel_region_tracker.h"
 
@@ -888,6 +894,91 @@ int main()
         }
         expect(enters == 1 && leave_count == 1,
                "A6: appear mode leave still works, no extra enter");
+    }
+
+    // M 系列：多卷同时在入口圈（多链模型）
+    // M1) 现场复现：先入的卷已报且停留，后一卷滚入 -> 两卷各报一次
+    {
+        ReelRegionTracker tracker(makeConfig());
+        ReelEventGate gate = makeFullGate(1000, 0, 1000, 1000);
+        long long now = 300000;
+        std::vector<ReelEnterEvent> events;
+        // 帧1：卷 Y 首次出现在圈内区域内 -> 报（rule=circle）
+        runUpdate(tracker, 1, "inside", 1, {makeBox(1000, 60)}, gate, now,
+                  &events, nullptr, {}, "cross");
+        int enters = countType(events, "enter");
+        // 帧2：Y 稍动 + 卷 X 在区域外滚近（橙框位置）-> X 建新链，不报
+        now += 100;
+        runUpdate(tracker, 1, "inside", 1, {makeBox(1010, 90)}, gate, now,
+                  &events, nullptr, {makeBox(954, -27)}, "cross");
+        enters += countType(events, "enter");
+        // 帧3：X 滚进区域内，Y 继续在区域内 -> X 报一条，Y 不重报
+        now += 100;
+        runUpdate(tracker, 1, "inside", 1,
+                  {makeBox(1020, 120), makeBox(1001, 0)}, gate, now, &events,
+                  nullptr, {}, "cross");
+        enters += countType(events, "enter");
+        bool second_at_x =
+            events.size() == 1 && events[0].x == 1001 && events[0].y == 0;
+        expect(enters == 2 && second_at_x,
+               "M1: follower reel fires its own enter while lead reel stays");
+    }
+
+    // M2) 两个卷同时滚入（同一请求）-> 各报一条
+    {
+        ReelRegionTracker tracker(makeConfig());
+        ReelEventGate gate = makeFullGate(1000, 0, 1000, 1000);
+        long long now = 310000;
+        std::vector<ReelEnterEvent> events;
+        runUpdate(tracker, 1, "inside", 1, {}, gate, now, &events);  // baseline
+        now += 100;
+        runUpdate(tracker, 1, "inside", 1, {}, gate, now, &events, nullptr,
+                  {makeBox(960, -30), makeBox(1040, -30)}, "cross");
+        expect(countType(events, "enter") == 0,
+               "M2: two approaching raws emit nothing");
+        now += 100;
+        runUpdate(tracker, 1, "inside", 1,
+                  {makeBox(960, 20), makeBox(1040, 20)}, gate, now, &events,
+                  nullptr, {}, "cross");
+        expect(countType(events, "enter") == 2,
+               "M2: two reels entering together fire two enters");
+    }
+
+    // M3) 同一卷的重复重叠框 -> 只报一条（重复检测防护）
+    {
+        ReelRegionTracker tracker(makeConfig());
+        ReelEventGate gate = makeFullGate(1000, 0, 1000, 1000);
+        long long now = 320000;
+        std::vector<ReelEnterEvent> events;
+        runUpdate(tracker, 1, "inside", 1, {}, gate, now, &events);
+        now += 100;
+        runUpdate(tracker, 1, "inside", 1,
+                  {makeBox(1000, 50), makeBox(1015, 55)}, gate, now, &events,
+                  nullptr, {}, "cross");
+        expect(countType(events, "enter") == 1,
+               "M3: duplicate overlapping boxes emit one enter");
+        now += 100;
+        runUpdate(tracker, 1, "inside", 1,
+                  {makeBox(1005, 60), makeBox(1020, 62)}, gate, now, &events,
+                  nullptr, {}, "cross");
+        expect(countType(events, "enter") == 0,
+               "M3: duplicates afterwards emit nothing");
+    }
+
+    // A7) appear 模式：两卷同帧出现在区域内 -> 各报一条
+    {
+        ReelRegionTracker tracker(makeConfig());
+        ReelEventGate gate = makeFullGate(1000, 0, 1000, 1000);
+        long long now = 330000;
+        std::vector<ReelEnterEvent> events;
+        runUpdate(tracker, 5, "outside", 2, {}, gate, now, nullptr, nullptr,
+                  {}, "appear");
+        now += 100;
+        runUpdate(tracker, 5, "outside", 2,
+                  {makeBox(800, 500), makeBox(1300, 600)}, gate, now, &events,
+                  nullptr, {}, "appear");
+        expect(countType(events, "enter") == 2,
+               "A7: appear mode two simultaneous reels fire two enters");
     }
 
     std::printf("\n%s (%d failure(s))\n", g_failed == 0 ? "ALL PASS" : "FAILED",

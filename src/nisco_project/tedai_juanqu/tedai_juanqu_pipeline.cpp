@@ -150,21 +150,16 @@ void drawEnterDebug(cv::Mat &img, int camera_id, const ReelEnterDebug &dbg,
                     cv::FONT_HERSHEY_DUPLEX, 0.5, kDupColor, 1, cv::LINE_AA);
     }
 
-    if (dbg.has_event) {
-        drawBox(dbg.box, kEnterColor, 3);
-        std::string rule;
-        if (dbg.rule == ReelEnterDebug::RULE_APPEAR) {
-            rule = "appear";
-        } else if (dbg.rule == ReelEnterDebug::RULE_CIRCLE) {
-            rule = "circle";
-        } else {
-            rule = "cross";
-        }
+    // 本次请求所有触发 enter 的框（多链模型下可能不止一个）
+    for (const auto &box : dbg.entered) {
+        drawBox(box, kEnterColor, 3);
+        double dx = (double)box.x - (double)dbg.gate.qishi.x;
+        double dy = (double)box.y - (double)dbg.gate.qishi.y;
         std::string label =
-            "ENTER d=" + fmtFixed(dbg.distance, 0) + " rule=" + rule;
+            "ENTER d=" + fmtFixed(std::sqrt(dx * dx + dy * dy), 0);
         cv::putText(img, label,
-                    cv::Point(dbg.box.x - dbg.box.width / 2,
-                              dbg.box.y - dbg.box.height / 2 - 8),
+                    cv::Point(box.x - box.width / 2,
+                              box.y - box.height / 2 - 8),
                     cv::FONT_HERSHEY_DUPLEX, 0.7, kEnterColor, 2, cv::LINE_AA);
     }
 
@@ -569,7 +564,7 @@ std::vector<ReelCameraOutput> TedaiJuanquPipeline::process(
     const long long event_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 
-    // 按 camera_id 升序处理（跨相机去重依赖：camera 5 依赖 camera 3 的本请求结果）
+    // 按 camera_id 升序处理
     std::map<int, ReelFrameInput *> frames_by_id;
     for (auto &fr : frames) {
         frames_by_id[fr.camera_id] = &fr;
@@ -603,18 +598,8 @@ std::vector<ReelCameraOutput> TedaiJuanquPipeline::process(
             if (camera_id == 0) {
                 detectReelExport(camera_id, src, params_it->second, out, st, diag);
             } else {
-                const ReelCameraOutput *prev_result = nullptr;
-                const ReelRoiParams *prev_params = nullptr;
-                if (camera_id == 5) {
-                    auto it = done.find(3);
-                    auto pit = camera_params_.find(3);
-                    if (it != done.end() && pit != camera_params_.end()) {
-                        prev_result = &it->second;
-                        prev_params = &pit->second;
-                    }
-                }
                 detectReelLocation(camera_id, src, params_it->second,
-                                   prev_result, prev_params, out, st, diag);
+                                   out, st, diag);
             }
             out.read_picture_flag = 1;
             // 盘卷进入区域事件（仅检测成功的相机）
@@ -651,10 +636,9 @@ std::vector<ReelCameraOutput> TedaiJuanquPipeline::process(
 
 void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
                                              const ReelRoiParams &params,
-                                             const ReelCameraOutput *prev_result,
-                                             const ReelRoiParams *prev_params,
-                                              ReelCameraOutput &out, ReelStepTiming &st,
-                                              ReelCameraDiagnostics &diag)
+                                             ReelCameraOutput &out,
+                                             ReelStepTiming &st,
+                                             ReelCameraDiagnostics &diag)
 {
     // camera 5 分类用干净图：绘制前先裁小 ROI（ROI 取自 camera_liuzhi_roi.json
     // 中 camera 5 的 outside_polygon 外接矩形，替代旧版整帧 src_clone 与写死坐标，
@@ -811,11 +795,10 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
     int outside_count = (int)outside_rects.size();
     int collect_count = (int)collect_rects.size();
 
-    // 诊断快照：区域判定后、排序/去重前
+    // 诊断快照：区域判定后、排序前
     diag.inside_assigned = inside_rects;
     diag.outside_assigned = outside_rects;
     diag.collect_assigned = collect_rects;
-    diag.inside_count_before_dedup = inside_count;
 
     // 排序（相机专属规则）
     auto t_sort0 = std::chrono::high_resolution_clock::now();
@@ -833,22 +816,6 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
     st.post_sort_ms =
         std::chrono::duration<double, std::milli>(t_sort1 - t_sort0).count();
 
-    // 跨区域重复盘卷过滤（camera5：用 camera3 inside 的像素坐标过滤自己的 outside 首盘）
-    auto t_dedup0 = std::chrono::high_resolution_clock::now();
-    int guolv_flag_outside = 0;
-    if (camera_id == 5 && prev_result && prev_params) {
-        diag.dedup_outside.prev_camera_id = 3;
-        removeChongfuPanjuanBetweenInsideOutside(
-            prev_result->inside, outside_rects, outside_count,
-            prev_params->inside_qishi, params.outside_qishi, guolv_flag_outside,
-            &diag.dedup_outside);
-    }
-    auto t_dedup1 = std::chrono::high_resolution_clock::now();
-    st.post_dedup_ms =
-        std::chrono::duration<double, std::milli>(t_dedup1 - t_dedup0).count();
-    diag.inside_count_after_dedup = inside_count;
-    diag.guolv_flag_outside = guolv_flag_outside;
-
     // ---- 绘制（与旧服务一致的样式） ----
     auto t_draw0 = std::chrono::high_resolution_clock::now();
     cv::Scalar color_center(0, 255, 0);
@@ -863,7 +830,8 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
         cv::rectangle(src, box, color_rec, 2);
         cv::circle(src, cv::Point(detection.x, detection.y), 5, color_center, -1);
         std::string class_string =
-            std::to_string(camera_id) + "cam_in_" + std::to_string(i + 1);
+            std::to_string(camera_id) + "cam_in_" + std::to_string(i + 1) +
+            cv::format(" (%d,%d)", detection.x, detection.y);
         cv::Size text_size =
             cv::getTextSize(class_string, cv::FONT_HERSHEY_DUPLEX, 1, 2, 0);
         cv::Rect text_box(box.x + box.width, box.y - 40,
@@ -890,7 +858,8 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
         cv::rectangle(src, box, color_rec_1, 2);
         cv::circle(src, cv::Point(detection.x, detection.y), 5, color_center_1, -1);
         std::string class_string =
-            std::to_string(camera_id) + "cam_out_" + std::to_string(i + 1);
+            std::to_string(camera_id) + "cam_out_" + std::to_string(i + 1) +
+            cv::format(" (%d,%d)", detection.x, detection.y);
         cv::Size text_size =
             cv::getTextSize(class_string, cv::FONT_HERSHEY_DUPLEX, 1, 2, 0);
         cv::Rect text_box(box.x, box.y - 40, text_size.width + 10, text_size.height + 20);
@@ -902,10 +871,6 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
         cv::putText(src, std::to_string(outside_count),
                     cv::Point(src.cols - 200, 200),
                     cv::FONT_HERSHEY_DUPLEX, 5, cv::Scalar(0, 0, 255), 2, 0);
-    }
-    if (guolv_flag_outside == 1) {
-        cv::line(src, cv::Point(2000, 0), cv::Point(2000, 500),
-                 cv::Scalar(0, 255, 0), 3);
     }
 
     cv::Scalar color_center_2(125, 255, 0);
@@ -920,7 +885,8 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
         cv::rectangle(src, box, color_rec_2, 2);
         cv::circle(src, cv::Point(detection.x, detection.y), 5, color_center_2, -1);
         std::string class_string =
-            std::to_string(camera_id) + "cam_collect_" + std::to_string(i + 1);
+            std::to_string(camera_id) + "cam_collect_" + std::to_string(i + 1) +
+            cv::format(" (%d,%d)", detection.x, detection.y);
         cv::Size text_size =
             cv::getTextSize(class_string, cv::FONT_HERSHEY_DUPLEX, 1, 2, 0);
         cv::Rect text_box(box.x, box.y - 40, text_size.width + 10, text_size.height + 20);
@@ -942,7 +908,8 @@ void TedaiJuanquPipeline::detectReelLocation(int camera_id, cv::Mat &src,
                        obj.rect.y - obj.rect.height / 2,
                        obj.rect.width, obj.rect.height);
             cv::rectangle(src, r, kRawColor, 2);
-            std::string label = cv::format("raw %.2f", obj.prob);
+            std::string label = cv::format("raw %.2f (%d,%d)", obj.prob,
+                                           obj.rect.x, obj.rect.y);
             int base = 0;
             cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_DUPLEX, 0.5,
                                           1, &base);
@@ -1080,8 +1047,6 @@ void TedaiJuanquPipeline::detectReelExport(int camera_id, cv::Mat &src,
 
     diag.inside_assigned = inside_rects;
     diag.outside_assigned = outside_rects;
-    diag.inside_count_before_dedup = inside_count;
-    diag.inside_count_after_dedup = inside_count;
 
     auto t_sort0 = std::chrono::high_resolution_clock::now();
     std::sort(inside_rects.begin(), inside_rects.end(), reelRectCmpYUp);
@@ -1104,7 +1069,8 @@ void TedaiJuanquPipeline::detectReelExport(int camera_id, cv::Mat &src,
         cv::rectangle(src, box, color_rec, 2);
         cv::circle(src, cv::Point(detection.x, detection.y), 5, color_center, -1);
         std::string class_string =
-            std::to_string(camera_id) + "cam_in_" + std::to_string(i + 1);
+            std::to_string(camera_id) + "cam_in_" + std::to_string(i + 1) +
+            cv::format(" (%d,%d)", detection.x, detection.y);
         cv::Size text_size =
             cv::getTextSize(class_string, cv::FONT_HERSHEY_DUPLEX, 1, 2, 0);
         cv::Rect text_box(box.x, box.y - 40, text_size.width + 10, text_size.height + 20);
@@ -1127,7 +1093,8 @@ void TedaiJuanquPipeline::detectReelExport(int camera_id, cv::Mat &src,
         cv::rectangle(src, box, color_rec_1, 2);
         cv::circle(src, cv::Point(detection.x, detection.y), 5, color_center_1, -1);
         std::string class_string =
-            std::to_string(camera_id) + "cam_out_" + std::to_string(i + 1);
+            std::to_string(camera_id) + "cam_out_" + std::to_string(i + 1) +
+            cv::format(" (%d,%d)", detection.x, detection.y);
         cv::Size text_size =
             cv::getTextSize(class_string, cv::FONT_HERSHEY_DUPLEX, 1, 2, 0);
         cv::Rect text_box(box.x, box.y - 40, text_size.width + 10, text_size.height + 20);

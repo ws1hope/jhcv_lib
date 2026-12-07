@@ -24,7 +24,8 @@ static void printHelp(const char* progName)
     std::cout << std::endl;
     std::cout << "Local test mode (single image or whole folder):" << std::endl;
     std::cout << "  " << progName << " --test -c config.yaml -i image.jpg -s east_detect" << std::endl;
-    std::cout << "  " << progName << " --test -c config.yaml -i image_dir -s west_detect" << std::endl;
+    std::cout << "  " << progName << " --test -c config.yaml -i image_dir -s west_detect"
+              << " -t tuofang" << std::endl;
     std::cout << std::endl;
     std::cout << "Options:" << std::endl;
     std::cout << "  -c, --config   Path to config YAML file (default: config.yaml)" << std::endl;
@@ -32,6 +33,8 @@ static void printHelp(const char* progName)
     std::cout << "  -i, --image    Image file or directory for local test" << std::endl;
     std::cout << "  -s, --station  Station ID for local test (east_detect / west_detect,"
                  " default: east_detect)" << std::endl;
+    std::cout << "  -t, --task     Task for local test (ocr / tuofang / wangang,"
+                 " default: ocr)" << std::endl;
     std::cout << "  -o, --outdir   Result output directory (default: ocr_tf_wg_result)" << std::endl;
     std::cout << "  -h, --help     Show this help" << std::endl;
 }
@@ -79,6 +82,7 @@ int main(int argc, char* argv[])
     bool test_mode = false;
     std::string test_image;
     std::string test_station = "east_detect";
+    std::string test_task = "ocr";
     std::string test_outdir = "";
 
     for (int i = 1; i < argc; i++) {
@@ -91,6 +95,8 @@ int main(int argc, char* argv[])
             test_image = argv[++i];
         } else if ((arg == "-s" || arg == "--station") && i + 1 < argc) {
             test_station = argv[++i];
+        } else if ((arg == "-t" || arg == "--task") && i + 1 < argc) {
+            test_task = argv[++i];
         } else if ((arg == "-o" || arg == "--outdir") && i + 1 < argc) {
             test_outdir = argv[++i];
         } else if (arg == "-h" || arg == "--help") {
@@ -102,6 +108,13 @@ int main(int argc, char* argv[])
     if (test_mode && test_image.empty()) {
         std::cerr << "[ERROR] --test mode requires -i <image_path_or_dir>" << std::endl;
         printHelp(argv[0]);
+        return 1;
+    }
+
+    if (test_mode && test_task != "ocr" && test_task != "tuofang"
+            && test_task != "wangang") {
+        std::cerr << "[ERROR] --task must be ocr / tuofang / wangang, got: "
+                  << test_task << std::endl;
         return 1;
     }
 
@@ -137,6 +150,7 @@ int main(int argc, char* argv[])
         std::cout << "[INFO] Local test: " << images.size()
                   << " image(s) from " << test_image
                   << ", station=" << test_station
+                  << ", task=" << test_task
                   << ", out_dir="
                   << (test_outdir.empty() ? "ocr_tf_wg_result" : test_outdir)
                   << std::endl;
@@ -147,7 +161,7 @@ int main(int argc, char* argv[])
             std::cout << "----------------------------------------" << std::endl;
             std::cout << "[" << (i + 1) << "/" << images.size() << "] "
                       << images[i] << std::endl;
-            int rc = service.runLocalTest(images[i], test_station, test_outdir);
+            int rc = service.runLocalTest(images[i], test_station, test_outdir, test_task);
             if (rc == 0) {
                 ok_count++;
             } else {

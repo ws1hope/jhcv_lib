@@ -235,9 +235,15 @@ struct FujianStationConfig {
     std::vector<FujianStationConfig> stations;
 };
 
-// ocr_tf_wg 单任务 ROI 列表：roi1、roi2… [[x1,y1],[x2,y2]] 两点正矩形（数量不限）
+// ocr_tf_wg 任务 ROI：roi1、roi2…（数量不限）
+// 每个 roi 为顶点序列 [[x1,y1],[x2,y2],...]：
+//   2 点 = 两点正矩形（兼容旧格式）；>=3 点 = 任意多边形（按顶点顺序闭合，
+//   裁剪时取外接矩形、多边形外像素置黑）
+struct OcrTfWgRoi {
+    std::vector<std::array<int, 2>> points;  // 顶点序列（数量 >= 2）
+};
 struct OcrTfWgTaskRoi {
-    std::vector<std::array<int, 4>> rois;
+    std::vector<OcrTfWgRoi> rois;
 };
 
 // ocr_tf_wg 单工位 ROI：工位 -> 任务（penma 喷号 / tuofang 脱方 / wangang 弯钢）
@@ -248,21 +254,32 @@ struct OcrTfWgStationRoi {
     OcrTfWgTaskRoi wangang;
 };
 
-// ocr_tf_wg 配置：喷号 OCR（断面定位 -> 字符实例分割+角度矫正 -> 方向分类 -> OCR）
-// 脱方 / 弯钢模型未上线，服务层对应任务恒返回 NA，config 仅预留其 ROI 配置项
+// ocr_tf_wg 配置：喷号 OCR（ROI/整图直进 -> 字符实例分割+角度矫正 -> 方向分类 -> OCR，
+// 无断面检测模型）+ 脱方检测（语义分割 -> 四边直线拟合 -> 四角内角直角判定
+// + 对角线差判定，配置 tuofang_model 后生效）；弯钢模型未上线，服务层对应任务恒返回 NA，
+// config 仅预留其 ROI 配置项
 struct OcrTfWgServerConfig {
     std::string service_name = "ocr_tf_wg";
     std::string host = "0.0.0.0";
     int port = 8095;
     std::string result_dir = "D:\\OcrTfWg\\result";
     std::string log_dir = "D:\\OcrTfWg\\log";
-    std::string section_crop_dir;     // 断面框裁剪图保存目录（为空则不保存）
-    std::string char_crop_dir;        // 方向矫正后字符裁剪图保存目录（为空则不保存）
-    std::string det_model;            // 断面定位模型（目标检测）
+    std::string ocr_section_crop_dir;     // penma OCR 断面(ROI)裁剪图保存目录（为空则不保存；
+                                          // 兼容旧键 section_crop_dir）
+    std::string tuofang_section_crop_dir; // 脱方 ROI 裁剪图保存目录（为空则不保存）
+    std::string wangang_section_crop_dir; // 弯钢断面裁剪图保存目录（为空则不保存；弯钢未上线，预留）
+    std::string char_crop_dir;            // 方向矫正后字符裁剪图保存目录（为空则不保存，仅 penma OCR）
     std::string char_seg_model;       // 字符实例分割模型
     std::string direction_cls_model;  // 字符方向分类模型（class_id 0=正向,1=翻转180°）
     std::string ocr_model;            // OCR 识别模型
     std::string ocr_label;            // OCR 字典
+    std::string tuofang_model;        // 脱方分割模型（为空则脱方任务恒返回 NA，行为同未上线）
+    std::string tuofang_label;        // 脱方分割字典（可选）
+    int tuofang_target_class_id = 1;  // 脱方目标类别 id（分割 mask 中参与直角检测的类别）
+    // 脱方直角容差（°）：断面内角偏离 90° 超过该值判为脱方告警
+    float tuofang_angle_tolerance_deg = 8.0f;
+    // 脱方对角线差判定：|d0-d1|/max(d0,d1) 超过该比例也判脱方告警；0=不启用
+    float tuofang_diagonal_diff_tolerance = 0.05f;
     // 方向分类判为"翻转(180)"时的置信度阈值；>0 时低于该值的字符不投翻转票。0=不过滤(默认)
     float dir_flip_conf_threshold = 0.0f;
     // OCR 纠错开关：每段结果第 3 位固定 'T'；第 11 位限定 A/W/X，识别为其他字符（如 K）改为 'X'

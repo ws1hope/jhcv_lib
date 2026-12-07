@@ -1,13 +1,22 @@
 server:
-  service_name: "ocr_tf_wg"
+  service_name: "jiuyang_cv"
   host: "127.0.0.1"
-  port: 8095
+  port: 6666
 models:
-  det_model: "models/ocr_tf_wg/penma_det.onnx"        # 断面定位（目标检测）
+  # 无断面检测模型：penma ROI 裁剪图（未配置 ROI 时整图）直接进字符实例分割
   char_seg_model: "models/ocr_tf_wg/char_seg.onnx"    # 字符实例分割
   direction_cls_model: "models/ocr_tf_wg/zifu_fx_cls.onnx"  # 字符方向分类（0=正向,1=翻转180°；留空则回退几何规则判向）
   ocr_model: "models/ocr_tf_wg/ocr6.onnx"
   ocr_label: "models/ocr_tf_wg/ocr6.yaml"
+  # 脱方检测（语义分割 -> 四边直线拟合 -> 四角内角直角判定）：
+  # 配置 tuofang_model 后 tuofang 节点返回 YES(脱方)/NO(正常)/NG(异常)；留空则恒返回 NA
+  tuofang_model: "models/ocr_tf_wg/tuofang.onnx"                          # 例: "models/ocr_tf_wg/tuofang_seg.onnx"
+  tuofang_label: "models/ocr_tf_wg/tuofang.yaml"                          # 分割字典（可选）
+  tuofang_target_class_id: 1                 # 脱方目标类别 id（mask 中参与直角检测的类别）
+  tuofang_angle_tolerance_deg: 8.0           # 直角容差（°），内角偏离 90° 超过该值判为脱方
+  tuofang_diagonal_diff_tolerance: 0.05      # 对角线差占比容差：|d0-d1|/长对角线 超过该值也算脱方；0=不启用
+  # 弯钢模型未上线，wangang 节点恒返回 NA（键名预留，当前配置不生效）
+  # wangang_model: "models/ocr_tf_wg/wangang.onnx"
   char_correction: false   # OCR 纠错：第3位固定T；第11位限定AWX，识别为其他字符(如K)改为X
   char_dedup: true         # 字符重复定位去重：同一字符区域两个几乎重合的框，保留置信度高的
   prefix_correction: true  # 断面前缀投票纠错：多断面时前10位逐位按多数投票统一（业务上前10位一定相同）
@@ -17,18 +26,23 @@ inference:
 output:
   result_dir: "D:\\OcrTfWg\\result"
   log_dir: "D:\\OcrTfWg\\log"
-  section_crop_dir: ""   # 断面框裁剪图保存目录（为空则不保存）
-  char_crop_dir: ""      # 方向矫正后字符裁剪图保存目录（为空则不保存）
-# 检测区域：工位 -> 任务 -> roi1、roi2…（数量不限；两点矩形 [[x1,y1],[x2,y2]]）
-# 对应工位或任务未配置时整图检测；tuofang / wangang 可现在预置，功能上线后直接生效
-# rois:
-#   east_detect:
-#     penma:
-#       roi1: [[100, 200], [800, 600]]
-#     tuofang:
-#       roi1: [[0, 0], [1920, 1080]]
-#     wangang:
-#       roi1: [[0, 0], [1920, 1080]]
-#   west_detect:
-#     penma:
-#       roi1: [[150, 250], [850, 650]]
+  ocr_section_crop_dir: ""      # penma OCR 断面(ROI)裁剪图保存目录（为空则不保存；兼容旧键 section_crop_dir）
+  tuofang_section_crop_dir: ""  # 脱方 ROI 裁剪图保存目录（为空则不保存）
+  wangang_section_crop_dir: ""  # 弯钢断面裁剪图保存目录（为空则不保存；弯钢未上线，预留）
+  char_crop_dir: ""             # 方向矫正后字符裁剪图保存目录（为空则不保存，仅 penma OCR）
+# 检测区域：工位 -> 任务 -> roi1、roi2…（数量不限）
+# roi 为顶点序列：2 点 [[x1,y1],[x2,y2]] = 两点正矩形（兼容旧格式）；>=3 点 = 多边形
+#（裁剪取外接矩形，多边形外像素置黑）
+# 对应工位或任务未配置时整图处理；penma / tuofang 已生效，wangang 预置待检测接入
+# 注意：wangang 的 ROI 按旋转后图像坐标配置（east 左转90°/west 右转90°，其余不旋转）
+rois:
+  east_detect:
+    penma:
+      roi1: [[732, 810], [1503, 1476]]
+    tuofang:
+      roi1: [[732, 810], [1503, 1476]]
+    wangang:
+      roi1: [[0, 0], [1920, 1080]]
+  west_detect:
+    penma:
+      roi1: [[150, 250], [850, 650]]

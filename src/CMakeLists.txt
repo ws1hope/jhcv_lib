@@ -117,7 +117,7 @@ set(FEIGANGCAO_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/jiuyang/feigangcao/feigangcao_service.cpp
 )
 
-# jiuyang/ocr_tf_wg 模块 - 喷号OCR(断面定位+字符实例分割矫正+方向分类)+脱方/弯钢预留服务
+# jiuyang/ocr_tf_wg 模块 - 喷号OCR(ROI直进字符实例分割矫正+方向分类,无断面检测)+脱方检测(复用 section_angle)+弯钢预留服务
 set(OCR_TF_WG_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/jiuyang/ocr_tf_wg/ocr_tf_wg_pipeline.cpp
     ${CMAKE_CURRENT_LIST_DIR}/jiuyang/ocr_tf_wg/ocr_tf_wg_service.cpp

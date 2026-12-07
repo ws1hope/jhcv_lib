@@ -94,13 +94,81 @@ static int correctSectionPrefixes(std::vector<OcrTfWgSectionResult>& sections)
     return corrected;
 }
 
+// 按多边形/矩形 ROI 裁剪图像：取顶点外接矩形（clamp 到图像内）作为裁剪范围；
+// 顶点 >=3 时按多边形掩膜把区域外像素置黑。bounds 返回实际裁剪矩形（原图坐标）
+static cv::Mat cropRoiRegion(const JHDeepCore::OcrTfWgRoi& roi,
+                             const cv::Mat& image, cv::Rect& bounds)
+{
+    bounds = cv::Rect();
+    if (roi.points.size() < 2 || image.empty()) return cv::Mat();
+
+    int x_min = roi.points[0][0], y_min = roi.points[0][1];
+    int x_max = x_min, y_max = y_min;
+    for (const auto& p : roi.points) {
+        x_min = std::min(x_min, p[0]);
+        y_min = std::min(y_min, p[1]);
+        x_max = std::max(x_max, p[0]);
+        y_max = std::max(y_max, p[1]);
+    }
+    bounds = ImageHelper::safeClampROI(x_min, y_min, x_max - x_min, y_max - y_min,
+                                       image.cols, image.rows);
+    if (bounds.area() <= 0) return cv::Mat();
+
+    cv::Mat region = image(bounds).clone();
+    if (roi.points.size() > 2) {
+        // 多边形 ROI：区域外像素置黑（多边形顶点平移到裁剪图坐标）
+        std::vector<cv::Point> poly;
+        poly.reserve(roi.points.size());
+        for (const auto& p : roi.points) {
+            poly.push_back(cv::Point(p[0] - bounds.x, p[1] - bounds.y));
+        }
+        cv::Mat mask = cv::Mat::zeros(region.size(), CV_8UC1);
+        cv::fillPoly(mask, std::vector<std::vector<cv::Point>>{poly}, cv::Scalar(255));
+        cv::Mat masked = cv::Mat::zeros(region.size(), region.type());
+        region.copyTo(masked, mask);
+        region = masked;
+    }
+    return region;
+}
+
+// 两点矩形展开为 4 角；>=3 点直接作为多边形顶点
+static OcrTfWgRoiDraw makeRoiDraw(const JHDeepCore::OcrTfWgRoi& roi, const cv::Rect& bounds)
+{
+    OcrTfWgRoiDraw draw;
+    draw.bounds = bounds;
+    if (roi.points.size() == 2) {
+        int x1 = roi.points[0][0], y1 = roi.points[0][1];
+        int x2 = roi.points[1][0], y2 = roi.points[1][1];
+        draw.points = {cv::Point(x1, y1), cv::Point(x2, y1),
+                       cv::Point(x2, y2), cv::Point(x1, y2)};
+    } else {
+        for (const auto& p : roi.points) {
+            draw.points.push_back(cv::Point(p[0], p[1]));
+        }
+    }
+    return draw;
+}
+
+// 在结果图上绘制检测区域：黄色闭合折线（矩形即矩形框）+ 外接矩形左上角 roiN 标注
+// （标注越出图顶时改画到框内）
+static void drawRoiRegions(cv::Mat& img, const std::vector<OcrTfWgRoiDraw>& rois)
+{
+    const cv::Scalar roi_color(0, 255, 255);
+    for (int i = 0; i < (int)rois.size(); i++) {
+        if (rois[i].points.size() < 2) continue;
+        std::vector<std::vector<cv::Point>> pts{rois[i].points};
+        cv::polylines(img, pts, true, roi_color, 2, cv::LINE_AA);
+        cv::Point label_pos(rois[i].bounds.x + 4, rois[i].bounds.y - 6);
+        if (label_pos.y < 15) label_pos.y = rois[i].bounds.y + 18;
+        cv::putText(img, cv::format("roi%d", i + 1), label_pos,
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6, roi_color, 2);
+    }
+}
+
 OcrTfWgPipeline::OcrTfWgPipeline(const OcrTfWgServerConfig& config)
     : config_(config)
 {
     int dev_id = (config_.device == "cuda" || config_.device == "gpu") ? 0 : -1;
-
-    det_ = std::make_unique<Detector>(config_.det_model, "", dev_id);
-    std::cout << "[OK] OcrTfWg section det model loaded: " << config_.det_model << std::endl;
 
     // iou=0.9：与 tiangangfujian 的 char_seg_ 一致，宽松保留全部字符候选框，
     // 避免密集字符在 NMS 阶段被误去重。
@@ -121,6 +189,19 @@ OcrTfWgPipeline::OcrTfWgPipeline(const OcrTfWgServerConfig& config)
     ocr_ = std::make_unique<OCRRecognizer>(config_.ocr_model, config_.ocr_label, dev_id);
     std::cout << "[OK] OcrTfWg OCR model loaded: " << config_.ocr_model << std::endl;
 
+    // 脱方检测模型（语义分割 + 四角直角判定 + 对角线差判定，同 section_angle）；
+    // 未配置则服务层脱方节点返回 NA 占位
+    if (!config_.tuofang_model.empty()) {
+        tuofang_ = std::make_unique<SectionAngleChecker>(
+            config_.tuofang_model, config_.tuofang_target_class_id,
+            config_.tuofang_angle_tolerance_deg, config_.tuofang_label, dev_id);
+        std::cout << "[OK] OcrTfWg tuofang seg model loaded: "
+                  << config_.tuofang_model << std::endl;
+    } else {
+        std::cout << "[INFO] OcrTfWg tuofang model not configured, "
+                     "tuofang returns NA" << std::endl;
+    }
+
     warmup();
 }
 
@@ -128,10 +209,6 @@ void OcrTfWgPipeline::warmup()
 {
     std::cout << "[INFO] Warming up ocr_tf_wg models..." << std::endl;
     std::vector<cv::Mat> dummy = {cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0))};
-
-    std::vector<DetectionResult> det_results;
-    det_->process(dummy, det_results);
-    std::cout << "[OK] Section detector warmed up" << std::endl;
 
     std::vector<InstanceSegmentationResult> seg_results;
     char_seg_->process(dummy, seg_results);
@@ -148,6 +225,12 @@ void OcrTfWgPipeline::warmup()
     ocr_->process(dummy, ocr_results);
     std::cout << "[OK] OCR recognizer warmed up" << std::endl;
 
+    if (tuofang_) {
+        std::vector<SectionAngleItem> tuofang_results;
+        tuofang_->process(dummy[0], tuofang_results);
+        std::cout << "[OK] Tuofang checker warmed up" << std::endl;
+    }
+
     std::cout << "[OK] Warmup complete." << std::endl;
 }
 
@@ -158,8 +241,8 @@ OcrTfWgPipelineResult OcrTfWgPipeline::process(const std::string& station_id,
     std::vector<OcrTfWgSectionResult> sections;
 
     // 按工位取该工位 penma（喷号）任务的 ROI 列表；
-    // 工位不存在或未配置 ROI 时整图检测
-    const std::vector<std::array<int, 4>>* rois = nullptr;
+    // 工位不存在或未配置 ROI 时整图处理
+    const std::vector<JHDeepCore::OcrTfWgRoi>* rois = nullptr;
     for (const auto& sr : config_.station_rois) {
         if (sr.station_id == station_id) {
             rois = &sr.penma.rois;
@@ -167,8 +250,10 @@ OcrTfWgPipelineResult OcrTfWgPipeline::process(const std::string& station_id,
         }
     }
 
+    // 检测区域（ROI，clamp 后实际推理范围），画到结果图上；整图处理时为空
+    std::vector<OcrTfWgRoiDraw> used_rois;
     if (rois == nullptr || rois->empty()) {
-        // 未配置 ROI：整图作为一个区域处理
+        // 未配置 ROI：整图作为一个断面处理
         if (verbose) std::cout << "[DEBUG] No rois configured for station "
                                << station_id << ", process whole image" << std::endl;
         processRegion(image, cv::Point(0, 0), 0, verbose, sections);
@@ -177,19 +262,20 @@ OcrTfWgPipelineResult OcrTfWgPipeline::process(const std::string& station_id,
         if (verbose) std::cout << "[DEBUG] " << rois->size()
                                << " roi(s) configured for station " << station_id << std::endl;
         for (int i = 0; i < (int)rois->size(); i++) {
-            const auto& r = (*rois)[i];
-            cv::Rect roi = ImageHelper::safeClampROI(
-                r[0], r[1], r[2], r[3], image.cols, image.rows);
-            if (roi.area() <= 0) {
-                if (verbose) std::cout << "[DEBUG] roi" << (i + 1) << " invalid, skip" << std::endl;
+            cv::Rect bounds;
+            cv::Mat region = cropRoiRegion((*rois)[i], image, bounds);
+            if (region.empty()) {
+                if (verbose) std::cout << "[DEBUG] roi" << (i + 1)
+                                       << " invalid, skip" << std::endl;
                 continue;
             }
             if (verbose) {
-                std::cout << "[DEBUG] roi" << (i + 1) << " = (" << roi.x << "," << roi.y
-                          << "," << roi.width << "," << roi.height << ")" << std::endl;
+                std::cout << "[DEBUG] roi" << (i + 1) << " = (" << bounds.x << ","
+                          << bounds.y << "," << bounds.width << "," << bounds.height
+                          << ")" << std::endl;
             }
-            cv::Mat region = image(roi).clone();
-            processRegion(region, roi.tl(), i + 1, verbose, sections);
+            used_rois.push_back(makeRoiDraw((*rois)[i], bounds));
+            processRegion(region, bounds.tl(), i + 1, verbose, sections);
         }
     }
 
@@ -226,8 +312,167 @@ OcrTfWgPipelineResult OcrTfWgPipeline::process(const std::string& station_id,
 
     result.sections = sections;
     result.all_results = joinSectionTexts(sections);
-    result.annotated_image = createAnnotatedImage(image, result.sections);
+    result.annotated_image = createAnnotatedImage(image, result.sections, used_rois);
 
+    return result;
+}
+
+bool OcrTfWgPipeline::tuofangEnabled() const
+{
+    return tuofang_ != nullptr;
+}
+
+OcrTfWgTuofangResult OcrTfWgPipeline::processTuofang(const std::string& station_id,
+                                                     const cv::Mat& image, bool verbose)
+{
+    OcrTfWgTuofangResult result;
+    if (!tuofang_ || image.empty()) return result;
+
+    // 实际参与推理的 ROI（多边形/矩形，原图坐标），用于画到结果图上；整图推理时为空
+    std::vector<OcrTfWgRoiDraw> used_rois;
+
+    // 单个实例结果换算到原图坐标并统一编号（多 ROI 时各区域独立计数 1..N，
+    // 这里按收集顺序全图重新编号，保证结果图与 items 的 id 唯一）
+    auto collect = [&](const std::vector<SectionAngleItem>& items, const cv::Point& offset) {
+        for (const auto& it : items) {
+            OcrTfWgTuofangItem out;
+            out.instance_id = static_cast<int>(result.items.size()) + 1;
+            for (int k = 0; k < 4; k++) {
+                out.corners[k] = it.corners[k] + cv::Point2f(
+                    static_cast<float>(offset.x), static_cast<float>(offset.y));
+                out.angles[k] = it.angles[k];
+            }
+            out.has_alert = it.has_alert;
+            // 对角线长度与差占比（角点顺时针排序：d0=角0-角2，d1=角1-角3）
+            out.diagonal0 = cv::norm(out.corners[2] - out.corners[0]);
+            out.diagonal1 = cv::norm(out.corners[3] - out.corners[1]);
+            float dmax = std::max(out.diagonal0, out.diagonal1);
+            out.diagonal_diff_ratio =
+                dmax > 1e-3f ? std::abs(out.diagonal0 - out.diagonal1) / dmax : 0.f;
+            // 对角线差判定（tuofang_diagonal_diff_tolerance<=0 不启用）
+            bool diag_alert = config_.tuofang_diagonal_diff_tolerance > 0.f &&
+                out.diagonal_diff_ratio > config_.tuofang_diagonal_diff_tolerance;
+            out.has_alert = out.has_alert || diag_alert;
+            if (verbose) {
+                std::cout << "  tuofang inst#" << out.instance_id
+                          << " angles=" << out.angles[0] << "," << out.angles[1]
+                          << "," << out.angles[2] << "," << out.angles[3]
+                          << " diag d0=" << out.diagonal0 << " d1=" << out.diagonal1
+                          << " diff=" << out.diagonal_diff_ratio * 100.f << "%"
+                          << (out.has_alert ? " ALERT" : " OK")
+                          << (diag_alert ? " [diagonal]" : "") << std::endl;
+            }
+            result.items.push_back(out);
+        }
+    };
+
+    // 按工位取该工位脱方任务的 ROI 列表；工位不存在或未配置 ROI 时整图推理
+    const std::vector<JHDeepCore::OcrTfWgRoi>* rois = nullptr;
+    for (const auto& sr : config_.station_rois) {
+        if (sr.station_id == station_id) {
+            rois = &sr.tuofang.rois;
+            break;
+        }
+    }
+
+    if (rois == nullptr || rois->empty()) {
+        if (verbose) std::cout << "[DEBUG] No tuofang rois configured for station "
+                               << station_id << ", process whole image" << std::endl;
+        std::vector<SectionAngleItem> items;
+        tuofang_->process(image, items);
+        collect(items, cv::Point(0, 0));
+        result.section_crops.push_back(image.clone());
+    } else {
+        if (verbose) std::cout << "[DEBUG] " << rois->size()
+                               << " tuofang roi(s) configured for station "
+                               << station_id << std::endl;
+        for (int i = 0; i < (int)rois->size(); i++) {
+            cv::Rect bounds;
+            cv::Mat region = cropRoiRegion((*rois)[i], image, bounds);
+            if (region.empty()) {
+                if (verbose) std::cout << "[DEBUG] tuofang roi" << (i + 1)
+                                       << " invalid, skip" << std::endl;
+                continue;
+            }
+            if (verbose) {
+                std::cout << "[DEBUG] tuofang roi" << (i + 1) << " = ("
+                          << bounds.x << "," << bounds.y << ","
+                          << bounds.width << "," << bounds.height << ")" << std::endl;
+            }
+            std::vector<SectionAngleItem> items;
+            tuofang_->process(region, items);
+            // ROI 内角点偏移回原图坐标
+            collect(items, bounds.tl());
+            used_rois.push_back(makeRoiDraw((*rois)[i], bounds));
+            result.section_crops.push_back(region);
+        }
+    }
+
+    result.annotated_image = createTuofangAnnotatedImage(
+        image, result.items, used_rois, config_.tuofang_diagonal_diff_tolerance);
+    return result;
+}
+
+OcrTfWgWangangResult OcrTfWgPipeline::processWangang(const std::string& station_id,
+                                                     const cv::Mat& image, bool verbose)
+{
+    OcrTfWgWangangResult result;
+    if (image.empty()) return result;
+
+    // ① 按工位旋转弯钢相机图：east 左转 90°（逆时针）、west 右转 90°（顺时针），
+    //    其余工位不旋转。旋转后图像宽高互换
+    if (station_id == "east_detect") {
+        cv::rotate(image, result.rotated_image, cv::ROTATE_90_COUNTERCLOCKWISE);
+    } else if (station_id == "west_detect") {
+        cv::rotate(image, result.rotated_image, cv::ROTATE_90_CLOCKWISE);
+    } else {
+        result.rotated_image = image;
+    }
+    const cv::Mat& work = result.rotated_image;
+    if (verbose) {
+        std::cout << "[DEBUG] wangang rotated: " << work.cols << "x" << work.rows
+                  << " (station " << station_id << ")" << std::endl;
+    }
+
+    // ② 按工位取该工位弯钢任务的 ROI（按旋转后图像坐标配置）；
+    //    工位不存在或未配置 ROI 时保留旋转后整图
+    const std::vector<JHDeepCore::OcrTfWgRoi>* rois = nullptr;
+    for (const auto& sr : config_.station_rois) {
+        if (sr.station_id == station_id) {
+            rois = &sr.wangang.rois;
+            break;
+        }
+    }
+
+    if (rois == nullptr || rois->empty()) {
+        if (verbose) std::cout << "[DEBUG] No wangang rois configured for station "
+                               << station_id << ", keep whole rotated image" << std::endl;
+        result.section_crops.push_back(work.clone());
+    } else {
+        if (verbose) std::cout << "[DEBUG] " << rois->size()
+                               << " wangang roi(s) configured for station "
+                               << station_id << std::endl;
+        for (int i = 0; i < (int)rois->size(); i++) {
+            cv::Rect bounds;
+            cv::Mat region = cropRoiRegion((*rois)[i], work, bounds);
+            if (region.empty()) {
+                if (verbose) std::cout << "[DEBUG] wangang roi" << (i + 1)
+                                       << " invalid, skip" << std::endl;
+                continue;
+            }
+            if (verbose) {
+                std::cout << "[DEBUG] wangang roi" << (i + 1) << " = ("
+                          << bounds.x << "," << bounds.y << ","
+                          << bounds.width << "," << bounds.height << ")" << std::endl;
+            }
+            result.rois.push_back(makeRoiDraw((*rois)[i], bounds));
+            result.section_crops.push_back(region);
+        }
+    }
+
+    // 结果展示图：旋转后整图 + ROI 标注（检测算法接入后在此图上叠加检测结果）
+    result.annotated_image = work.clone();
+    drawRoiRegions(result.annotated_image, result.rois);
     return result;
 }
 
@@ -237,141 +482,113 @@ void OcrTfWgPipeline::processRegion(const cv::Mat& region_img,
                                     bool verbose,
                                     std::vector<OcrTfWgSectionResult>& sections)
 {
-    std::vector<cv::Mat> det_imgs = {region_img};
-    std::vector<DetectionResult> det_results;
-    det_->process(det_imgs, det_results);
-    DetectionResult det_result = det_results.empty() ? DetectionResult{} : det_results[0];
+    // 无断面检测模型：整个区域（ROI 裁剪图或整图）即一个断面，直接进字符实例分割
+    if (region_img.empty()) return;
+
+    OcrTfWgSectionResult sec;
+    sec.roi_index = roi_index;
+    sec.bbox_on_src = cv::Rect(region_offset, region_img.size());
+
+    cv::Mat section_img = region_img.clone();
+    sec.section_image = section_img;
 
     if (verbose) {
-        std::cout << "[DEBUG] region roi" << roi_index
-                  << " sections detected: " << det_result.num_detections << std::endl;
+        std::cout << "[DEBUG] region roi" << roi_index << " = ("
+                  << sec.bbox_on_src.x << "," << sec.bbox_on_src.y << ","
+                  << sec.bbox_on_src.width << "," << sec.bbox_on_src.height << ")"
+                  << std::endl;
     }
 
-    std::vector<Detection> dets = det_result.detections;
-    // 区域内断面按 x 从左到右
-    std::sort(dets.begin(), dets.end(),
-        [](const Detection& a, const Detection& b) {
-            return a.bbox.x < b.bbox.x;
+    // 字符实例分割 + 断面角度矫正
+    cv::Mat rotated_image;
+    std::vector<CharCropInfo> char_crops;
+    detectAndRotateChars(section_img, rotated_image, char_crops);
+    sec.rotated_image = rotated_image;
+
+    if (char_crops.empty()) {
+        if (verbose) std::cout << "  roi" << roi_index << " no chars detected" << std::endl;
+        sections.push_back(std::move(sec));
+        return;
+    }
+
+    if (verbose) std::cout << "  roi" << roi_index << " "
+                           << char_crops.size() << " chars detected" << std::endl;
+
+    // 按矫正后 y 坐标从小到大排序（从上到下阅读顺序）
+    std::sort(char_crops.begin(), char_crops.end(),
+        [](const CharCropInfo& a, const CharCropInfo& b) {
+            return a.center_y < b.center_y;
         });
 
-    for (int i = 0; i < (int)dets.size(); i++) {
-        const auto& d = dets[i];
-
-        if (verbose) {
-            std::cout << "  sec[" << i << "] class=" << d.class_name
-                 << " conf=" << d.confidence
-                 << " bbox=(" << d.bbox.x << "," << d.bbox.y
-                 << "," << d.bbox.width << "," << d.bbox.height
-                 << ")" << std::endl;
-        }
-
-        cv::Rect roi = ImageHelper::safeClampROI(
-            d.bbox.x, d.bbox.y, d.bbox.width, d.bbox.height,
-            region_img.cols, region_img.rows);
-        if (roi.area() <= 0) continue;
-
-        OcrTfWgSectionResult sec;
-        sec.roi_index = roi_index;
-        sec.class_name = d.class_name;
-        sec.confidence = d.confidence;
-        sec.class_id = d.class_id;
-        sec.bbox_on_src = cv::Rect(roi.tl() + region_offset, roi.br() + region_offset);
-
-        cv::Mat section_img = region_img(roi).clone();
-        if (section_img.empty()) continue;
-        sec.section_image = section_img;
-
-        // 字符实例分割 + 断面角度矫正
-        cv::Mat rotated_image;
-        std::vector<CharCropInfo> char_crops;
-        detectAndRotateChars(section_img, rotated_image, char_crops);
-        sec.rotated_image = rotated_image;
-
-        if (char_crops.empty()) {
-            if (verbose) std::cout << "  sec[" << i << "] no chars detected" << std::endl;
-            sections.push_back(std::move(sec));
-            continue;
-        }
-
-        if (verbose) std::cout << "  sec[" << i << "] "
-                               << char_crops.size() << " chars detected" << std::endl;
-
-        // 按矫正后 y 坐标从小到大排序（从上到下阅读顺序）
-        std::sort(char_crops.begin(), char_crops.end(),
-            [](const CharCropInfo& a, const CharCropInfo& b) {
-                return a.center_y < b.center_y;
-            });
-
-        // 方向判别：模型可用时逐字符分类 + 断面内多数投票；否则回退几何规则
-        std::vector<cv::Mat> char_images_before;
-        for (auto& crop : char_crops) {
-            char_images_before.push_back(crop.image.clone());
-        }
-        int dir_flag = direction_cls_ ? classifyDirectionByModel(char_crops)
-                                      : classifyDirectionByGeometry(char_crops);
-        sec.direction_flag = dir_flag;
-        if (verbose) std::cout << "  sec[" << i << "] direction: " << dir_flag
-                               << (dir_flag == 180 ? " (flip 180)" : "")
-                               << (direction_cls_ ? " [model]" : " [geometry]")
-                               << std::endl;
-
-        for (int ci = 0; ci < (int)char_crops.size(); ci++) {
-            if (dir_flag == 180 && !char_crops[ci].image.empty()) {
-                cv::Mat flipped;
-                cv::flip(char_crops[ci].image, flipped, -1);
-                char_crops[ci].image = flipped.clone();
-            }
-        }
-
-        if (dir_flag == 180) {
-            // 180 度时整个断面上下颠倒，字符阅读顺序同步反转；
-            // char_images_before 与 char_crops 一一对应，需同步反转
-            std::reverse(char_crops.begin(), char_crops.end());
-            std::reverse(char_images_before.begin(), char_images_before.end());
-        }
-
-        // 逐字符 OCR，按排序顺序拼接
-        std::string text;
-        int text_offset = 0;
-        for (int ci = 0; ci < (int)char_crops.size(); ci++) {
-            OcrTfWgCharResult chr;
-            chr.bbox_on_rotated = char_crops[ci].bbox;
-            chr.image_before_flip = char_images_before[ci];
-            chr.image_after_flip = char_crops[ci].image;
-            chr.direction_flag = dir_flag;
-
-            cv::Mat bgr;
-            if (char_crops[ci].image.channels() == 1)
-                cv::cvtColor(char_crops[ci].image, bgr, cv::COLOR_GRAY2BGR);
-            else
-                bgr = char_crops[ci].image;
-
-            std::vector<cv::Mat> ocr_imgs = {bgr};
-            std::vector<OCRResult> ocr_results;
-            ocr_->process(ocr_imgs, ocr_results);
-
-            std::string t;
-            if (!ocr_results.empty() && !ocr_results[0].boxes.empty()) {
-                t = ocr_results[0].boxes[0].text;
-            }
-            chr.ocr_text = config_.char_correction
-                               ? correctPenmaTextAt(t, text_offset) : t;
-            if (verbose) {
-                std::cout << "    char[" << ci << "] text=\"" << t << "\""
-                          << (config_.char_correction
-                                  ? " -> \"" + chr.ocr_text + "\"" : "")
-                          << std::endl;
-            }
-            sec.chars.push_back(std::move(chr));
-
-            text += t;
-            text_offset += (int)t.size();
-        }
-
-        sec.ocr_text = config_.char_correction
-                           ? correctPenmaTextAt(text, 0) : text;
-        sections.push_back(std::move(sec));
+    // 方向判别：模型可用时逐字符分类 + 断面内多数投票；否则回退几何规则
+    std::vector<cv::Mat> char_images_before;
+    for (auto& crop : char_crops) {
+        char_images_before.push_back(crop.image.clone());
     }
+    int dir_flag = direction_cls_ ? classifyDirectionByModel(char_crops)
+                                  : classifyDirectionByGeometry(char_crops);
+    sec.direction_flag = dir_flag;
+    if (verbose) std::cout << "  roi" << roi_index << " direction: " << dir_flag
+                           << (dir_flag == 180 ? " (flip 180)" : "")
+                           << (direction_cls_ ? " [model]" : " [geometry]")
+                           << std::endl;
+
+    for (int ci = 0; ci < (int)char_crops.size(); ci++) {
+        if (dir_flag == 180 && !char_crops[ci].image.empty()) {
+            cv::Mat flipped;
+            cv::flip(char_crops[ci].image, flipped, -1);
+            char_crops[ci].image = flipped.clone();
+        }
+    }
+
+    if (dir_flag == 180) {
+        // 180 度时整个断面上下颠倒，字符阅读顺序同步反转；
+        // char_images_before 与 char_crops 一一对应，需同步反转
+        std::reverse(char_crops.begin(), char_crops.end());
+        std::reverse(char_images_before.begin(), char_images_before.end());
+    }
+
+    // 逐字符 OCR，按排序顺序拼接
+    std::string text;
+    int text_offset = 0;
+    for (int ci = 0; ci < (int)char_crops.size(); ci++) {
+        OcrTfWgCharResult chr;
+        chr.bbox_on_rotated = char_crops[ci].bbox;
+        chr.image_before_flip = char_images_before[ci];
+        chr.image_after_flip = char_crops[ci].image;
+        chr.direction_flag = dir_flag;
+
+        cv::Mat bgr;
+        if (char_crops[ci].image.channels() == 1)
+            cv::cvtColor(char_crops[ci].image, bgr, cv::COLOR_GRAY2BGR);
+        else
+            bgr = char_crops[ci].image;
+
+        std::vector<cv::Mat> ocr_imgs = {bgr};
+        std::vector<OCRResult> ocr_results;
+        ocr_->process(ocr_imgs, ocr_results);
+
+        std::string t;
+        if (!ocr_results.empty() && !ocr_results[0].boxes.empty()) {
+            t = ocr_results[0].boxes[0].text;
+        }
+        chr.ocr_text = config_.char_correction
+                           ? correctPenmaTextAt(t, text_offset) : t;
+        if (verbose) {
+            std::cout << "    char[" << ci << "] text=\"" << t << "\""
+                      << (config_.char_correction
+                              ? " -> \"" + chr.ocr_text + "\"" : "")
+                      << std::endl;
+        }
+        sec.chars.push_back(std::move(chr));
+
+        text += t;
+        text_offset += (int)t.size();
+    }
+
+    sec.ocr_text = config_.char_correction
+                       ? correctPenmaTextAt(text, 0) : text;
+    sections.push_back(std::move(sec));
 }
 
 void OcrTfWgPipeline::detectAndRotateChars(const cv::Mat& section_roi,
@@ -548,6 +765,83 @@ int OcrTfWgPipeline::classifyDirectionByGeometry(
     return 0;                            // 上下相等无法判断，默认 0 度
 }
 
+// 脱方检测结果图绘制：每个实例画四边形边线 + 角点圆点 + 各角角度文本 + 中心实例号/状态，
+// 告警实例红色、正常实例绿色（画法同 seg_angle_test drawItems）。
+// 角度文本沿角点指向中心的反方向（外侧）偏移，避免压在边线上。
+// rois 非空时把各检测区域画成黄色矩形并在左上角标注 roiN（配置了 ROI 才画）。
+cv::Mat OcrTfWgPipeline::createTuofangAnnotatedImage(
+    const cv::Mat& src_img,
+    const std::vector<OcrTfWgTuofangItem>& items,
+    const std::vector<OcrTfWgRoiDraw>& rois,
+    float diag_tol)
+{
+    cv::Mat annotated = src_img.clone();
+    if (annotated.empty()) return annotated;
+
+    // 检测区域（ROI 多边形/矩形）：黄色闭合折线 + 左上角 roiN 标注
+    drawRoiRegions(annotated, rois);
+
+    for (const auto& item : items) {
+        const cv::Scalar color = item.has_alert
+            ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0);
+
+        cv::Point2f center(0.f, 0.f);
+        for (int i = 0; i < 4; i++) center += item.corners[i];
+        center *= 0.25f;
+
+        for (int i = 0; i < 4; i++) {
+            cv::line(annotated, item.corners[i], item.corners[(i + 1) % 4],
+                     color, 2, cv::LINE_AA);
+            cv::circle(annotated, item.corners[i], 5, color, -1, cv::LINE_AA);
+
+            std::string angle_text = cv::format("%.1f deg", item.angles[i]);
+            cv::Point2f dir = center - item.corners[i];
+            float norm = cv::norm(dir);
+            if (norm > 1.f) dir /= norm;
+            else dir = cv::Point2f(1.f, 1.f);
+            cv::Point origin(static_cast<int>(item.corners[i].x - dir.x * 22.f),
+                             static_cast<int>(item.corners[i].y - dir.y * 22.f + 5.f));
+            cv::putText(annotated, angle_text, origin,
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv::LINE_AA);
+        }
+
+        // 对角线（细线）：d0=角0-角2，d1=角1-角3
+        cv::line(annotated, item.corners[0], item.corners[2], color, 1, cv::LINE_AA);
+        cv::line(annotated, item.corners[1], item.corners[3], color, 1, cv::LINE_AA);
+
+        std::string id_text = cv::format("#%d %s", item.instance_id,
+                                         item.has_alert ? "ALERT" : "OK");
+        // 中心两行标注（实例号/状态 + 对角线长度），贴近图边时钳位在图内
+        int baseline = 0;
+        const cv::Size id_size = cv::getTextSize(
+            id_text, cv::FONT_HERSHEY_SIMPLEX, 0.6, 2, &baseline);
+        std::string diag_text = cv::format("d0=%.1f d1=%.1f diff=%.1f%%",
+            item.diagonal0, item.diagonal1, item.diagonal_diff_ratio * 100.f);
+        if (diag_tol > 0.f && item.diagonal_diff_ratio > diag_tol) {
+            diag_text += " DIFF!";
+        }
+        const cv::Size diag_size = cv::getTextSize(
+            diag_text, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
+        int text_w = std::max(id_size.width, diag_size.width);
+        cv::Point text_org(static_cast<int>(center.x) - text_w / 2,
+                           static_cast<int>(center.y + 5.f));
+        text_org.x = std::max(4, std::min(text_org.x,
+            annotated.cols - text_w - 4));
+        text_org.y = std::max(id_size.height + 4, std::min(text_org.y,
+            annotated.rows - diag_size.height - id_size.height - 6));
+
+        cv::putText(annotated, id_text,
+                    cv::Point(text_org.x, text_org.y),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv::LINE_AA);
+        // 中心第二行：两条对角线长度与差占比；启用判定且超差时追加 DIFF! 标记
+        cv::putText(annotated, diag_text,
+                    cv::Point(text_org.x, text_org.y + id_size.height + 4),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv::LINE_AA);
+    }
+
+    return annotated;
+}
+
 // 归一为 3 通道 BGR，供结果图拼接（灰度/4通道/3通道通吃；空图返回空）(同 tiangangfujian)
 static cv::Mat toBgrImage(const cv::Mat& img)
 {
@@ -578,23 +872,16 @@ static cv::Mat scaleToHeight(const cv::Mat& img, int h)
 
 cv::Mat OcrTfWgPipeline::createAnnotatedImage(
     const cv::Mat& src_img,
-    const std::vector<OcrTfWgSectionResult>& sections)
+    const std::vector<OcrTfWgSectionResult>& sections,
+    const std::vector<OcrTfWgRoiDraw>& rois)
 {
     cv::Mat annotated = src_img.clone();
 
-    // 层1: 断面 det 框（绿色）+ 标签
-    for (int i = 0; i < (int)sections.size(); i++) {
-        const auto& s = sections[i];
-        cv::rectangle(annotated, s.bbox_on_src, cv::Scalar(0, 255, 0), 2);
+    // 层0: 检测区域（ROI 多边形/矩形，clamp 后实际推理范围）：黄色闭合折线 +
+    // 左上角 roiN 标注（配置了 ROI 才画）
+    drawRoiRegions(annotated, rois);
 
-        std::string label = cv::format("sec%d %s %.2f", i + 1,
-                                       s.class_name.c_str(), s.confidence);
-        cv::putText(annotated, label,
-                    cv::Point(s.bbox_on_src.x, s.bbox_on_src.y - 5),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 0), 2);
-    }
-
-    // 层2: 左上角结果文字（每个断面一行，从上到下，红色大字）；
+    // 层1: 左上角结果文字（每个断面一行，从上到下，红色大字）；
     // 超宽时右侧加宽画布（同 tiangangfujian 层2）
     {
         const double fs = 4.5;      // 字号（加大）
@@ -622,7 +909,7 @@ cv::Mat OcrTfWgPipeline::createAnnotatedImage(
         }
     }
 
-    // 层3: 底部新增"字符片段方向矫正前/后"对照面板（同 tiangangfujian 层3）。
+    // 层2: 底部新增"字符片段方向矫正前/后"对照面板（同 tiangangfujian 层3）。
     // 所有断面的字符排在同一对 before/after 行中，每列一个字符并标注断面号。
     struct PanelCharRef {
         int sec_index;   // 断面下标（0 基）

@@ -370,7 +370,8 @@ class TiangangfujianService {
 // 九阳 喷号OCR/脱方/弯钢 识别服务：
 // 请求 {station_id, picture_path}，picture_path 按 '&' 拼 3 张图
 // （喷号相机/脱方相机/弯钢相机），返回按任务分键 {ocr, tuofang, wangang}。
-// 当前仅 ocr 可用；tuofang/wangang 恒返回 state_flag=NA，无 result 字段。
+// ocr 返回识别文本；tuofang 配置脱方模型后返回 YES（脱方）/NO（正常）/NG（异常），
+// 未配置模型时恒返回 state_flag=NA；wangang 恒返回 state_flag=NA（无 result 字段）。
 class OcrTfWgServicePrivate;
 class OcrTfWgService {
   public:
@@ -382,9 +383,12 @@ class OcrTfWgService {
 
     const struct OcrTfWgServerConfig &config() const;
     std::string handleRequest(const std::string &req_body);
+    // task：本地测试任务选择，"ocr"（默认，喷号 OCR）/ "tuofang"（脱方检测）/
+    //       "wangang"（弯钢旋转+ROI 裁剪预处理，检测未接入）
     int runLocalTest(const std::string &image_path,
                      const std::string &station_id,
-                     const std::string &out_dir = "");
+                     const std::string &out_dir = "",
+                     const std::string &task = "ocr");
 
   private:
     std::shared_ptr<OcrTfWgServicePrivate> m_pHandle;

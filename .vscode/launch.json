@@ -1507,6 +1507,7 @@
         },
         {
             // 九阳 喷号OCR 本地测试：单图/目录推理（-s east_detect/west_detect 选 ROI）
+            // 默认任务 ocr（tuofang 节点恒 NA）；脱方任务用下面 tuofang 配置或加 -t tuofang
             // 测试图放 images/ocr_tf_wg/
             "name": "ocr_tf_wg - local test",
             "type": "cppvsdbg",
@@ -1515,8 +1516,57 @@
             "args": [
                 "--test",
                 "-c", "test/ocr_tf_wg/config.yaml",
-                "-i", "images/ocr_tf_wg/20261125103813.jpg",
+                "-i", "images/ocr_tf_wg/20261202043000.jpg",
                 "-s", "east_detect"
+            ],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                {
+                    "name": "PATH",
+                    "value": "${workspaceFolder}/build/bin/Release;G:/3thirdparty/onnxruntime-1.21.1-cuda12.8-cudnn9-sm86-sm89-sm120-win-x64/bin;G:/3thirdparty/opencv/build/x64/vc16/bin;C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin;G:/3thirdparty/tensorrt/lib;${env:PATH}"
+                }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "build"
+        },
+        {
+            // 九阳 脱方检测 本地测试：-t tuofang 指定任务（输入图为脱方相机图，
+            // 返回 YES(脱方)/NO(正常)/NG(异常)，无 result 字段，结果看标注图与 state_flag）
+            "name": "ocr_tf_wg - local test (tuofang)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/bin/Release/ocr_tf_wg.exe",
+            "args": [
+                "--test",
+                "-c", "test/ocr_tf_wg/config.yaml",
+                "-i", "images/ocr_tf_wg/20261202043000.jpg",
+                "-s", "east_detect",
+                "-t", "tuofang"
+            ],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                {
+                    "name": "PATH",
+                    "value": "${workspaceFolder}/build/bin/Release;G:/3thirdparty/onnxruntime-1.21.1-cuda12.8-cudnn9-sm86-sm89-sm120-win-x64/bin;G:/3thirdparty/opencv/build/x64/vc16/bin;C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin;G:/3thirdparty/tensorrt/lib;${env:PATH}"
+                }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "build"
+        },
+        {
+            // 九阳 弯钢预处理 本地测试：-t wangang 指定任务（输入图为弯钢相机图，
+            // east 左转90°/west 右转90° 后按 ROI 裁剪，检测未接入，恒返回 NA，
+            // 结果图为旋转后 ROI 标注图）
+            "name": "ocr_tf_wg - local test (wangang)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/bin/Release/ocr_tf_wg.exe",
+            "args": [
+                "--test",
+                "-c", "test/ocr_tf_wg/config.yaml",
+                "-i", "images/ocr_tf_wg/20261202043000.jpg",
+                "-s", "east_detect",
+                "-t", "wangang"
             ],
             "cwd": "${workspaceFolder}",
             "environment": [

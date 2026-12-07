@@ -21,13 +21,10 @@ struct OcrTfWgCharResult {
     std::string ocr_text;          // 该字符识别结果
 };
 
-// 单个断面结果
+// 单个断面结果（penma 无断面检测模型，断面即配置的 ROI 区域本身；未配置 ROI 时为整图）
 struct OcrTfWgSectionResult {
-    cv::Rect bbox_on_src;          // 断面框在原图上的 ROI（已含 ROI 区域偏移）
+    cv::Rect bbox_on_src;          // 断面区域在原图上的范围（配置 ROI 时即该 ROI 矩形）
     int roi_index = 0;             // 所属全局 ROI 编号（1-N，未配置 ROI 时为 0）
-    std::string class_name;
-    float confidence = 0.f;
-    int class_id = 0;
     cv::Mat section_image;         // 断面裁剪图（送字符分割的输入）
     cv::Mat rotated_image;         // 角度矫正后的断面图
     int direction_flag = 0;        // 断面方向投票结果（0 或 180）
@@ -42,21 +39,73 @@ struct OcrTfWgPipelineResult {
     cv::Mat annotated_image;       // 断面框 + OCR 文本 + 字符矫正对照面板的结果图
 };
 
-// 喷号 OCR pipeline：目标检测定位断面 -> 逐断面字符实例分割+角度矫正
-// -> 方向分类模型判向（逐字符分类 + 断面内多数投票；未配置模型时回退几何规则）
-// 矫正为 0 度 -> 逐字符 OCR -> 纠错/去重/前缀投票
+// 脱方检测单个实例结果（角点/角度已含 ROI 偏移，为原图坐标）
+struct OcrTfWgTuofangItem {
+    int instance_id = 0;
+    cv::Point2f corners[4];
+    float angles[4] = {0.f, 0.f, 0.f, 0.f};
+    bool has_alert = false;        // 内角超差或对角线差超差 -> 脱方告警
+    float diagonal0 = 0.f;         // 对角线长度：corners[0]-corners[2]（px）
+    float diagonal1 = 0.f;         // 对角线长度：corners[1]-corners[3]（px）
+    float diagonal_diff_ratio = 0.f;  // 对角线差占比：|d0-d1|/max(d0,d1)
+};
+
+// 单图脱方检测结果
+struct OcrTfWgTuofangResult {
+    std::vector<OcrTfWgTuofangItem> items;  // 各断面实例（instance_id 全图重新编号）
+    std::vector<cv::Mat> section_crops;     // 各实际推理区域（ROI 裁剪图或整图），供裁剪保存
+    cv::Mat annotated_image;                // 四边形 + 角度标注结果图
+};
+
+// 结果图绘制的检测区域（多边形或矩形，原图坐标）
+struct OcrTfWgRoiDraw {
+    std::vector<cv::Point> points;  // 多边形顶点（两点矩形展开为 4 角，按闭合折线绘制）
+    cv::Rect bounds;                // 外接矩形（clamp 后实际裁剪范围）
+};
+
+// 单图弯钢预处理结果（检测算法未接入，当前为：按工位旋转 + ROI 裁剪，均在旋转后图上）
+struct OcrTfWgWangangResult {
+    cv::Mat rotated_image;              // 旋转后的整图（east 左转90°/west 右转90°，其余不旋转）
+    std::vector<OcrTfWgRoiDraw> rois;   // 旋转后图上的检测区域
+    std::vector<cv::Mat> section_crops; // 各 ROI 裁剪图（多边形外像素置黑）
+    cv::Mat annotated_image;            // 旋转后整图 + ROI 标注结果图
+};
+
+// 喷号 OCR pipeline（无断面检测模型）：penma ROI 裁剪图（未配置 ROI 时整图）直接送
+// 字符实例分割+角度矫正 -> 方向分类模型判向（逐字符分类 + 断面内多数投票；
+// 未配置模型时回退几何规则）矫正为 0 度 -> 逐字符 OCR -> 纠错/去重/前缀投票
+// 另含脱方检测 processTuofang（复用 section_angle 的 SectionAngleChecker，
+// 配置 tuofang_model 后生效）
 class OcrTfWgPipeline {
 public:
     explicit OcrTfWgPipeline(const OcrTfWgServerConfig& config);
 
     // station_id：east_detect / west_detect，用于选择 config 中该工位 penma 任务的 ROI；
-    // 工位不存在或未配置 ROI 时整图检测
+    // 工位不存在或未配置 ROI 时整图处理
     OcrTfWgPipelineResult process(const std::string& station_id,
                                   const cv::Mat& image, bool verbose = false);
 
+    // 脱方模型是否已配置（决定服务层脱方节点返回真实结果还是 NA 占位）
+    bool tuofangEnabled() const;
+
+    // 脱方检测：语义分割 -> 目标类别 mask -> 四边直线拟合 -> 四角内角直角判定
+    // （同 nisco_project/section_angle SectionAngleChecker）。
+    // 按工位取 config 中该工位 tuofang 任务的 ROI，逐区域推理后角点偏移回原图坐标；
+    // 工位不存在或未配置 ROI 时整图推理
+    OcrTfWgTuofangResult processTuofang(const std::string& station_id,
+                                        const cv::Mat& image, bool verbose = false);
+
+    // 弯钢预处理（检测算法未接入）：
+    // ① 按工位旋转弯钢相机图：east_detect 左转 90°（逆时针）、west_detect 右转 90°
+    //    （顺时针），其余工位不旋转；
+    // ② 按旋转后图像坐标配置的 wangang ROI 逐区域裁剪（支持多边形，多边形外像素置黑）；
+    // 未配置 ROI 时保留旋转后整图
+    OcrTfWgWangangResult processWangang(const std::string& station_id,
+                                        const cv::Mat& image, bool verbose = false);
+
 private:
-    // 单个区域内检测断面并逐断面处理
-    // region_offset：该区域在原图上的偏移，用于把断面框映射回原图坐标；
+    // 单个区域（ROI 裁剪图或整图）直接进字符实例分割并完成判向/OCR：
+    // region_offset：该区域在原图上的偏移，用于把区域框映射回原图坐标；
     // roi_index：全局 ROI 编号（1-N），未配置 ROI 时传 0
     void processRegion(const cv::Mat& region_img,
                        const cv::Point& region_offset,
@@ -83,14 +132,28 @@ private:
     int classifyDirectionByGeometry(const std::vector<CharCropInfo>& char_crops);
 
     void warmup();
+    // 喷号 OCR 结果图绘制（无 det 框层）：检测区域（ROI 多边形/矩形）+ OCR 文本层
+    // + 字符矫正对照面板；rois 非空时把各检测区域画成黄色闭合折线 + roiN 标注
     cv::Mat createAnnotatedImage(
         const cv::Mat& src_img,
-        const std::vector<OcrTfWgSectionResult>& sections);
+        const std::vector<OcrTfWgSectionResult>& sections,
+        const std::vector<OcrTfWgRoiDraw>& rois = {});
 
-    std::unique_ptr<Detector> det_;                  // 断面定位（目标检测）
+    // 脱方检测结果图绘制：四边形边线 + 角点圆点 + 各角角度文本 + 中心实例号/状态
+    // （告警红/正常绿，画法同 seg_angle_test drawItems）；
+    // 对角线细线 + 中心第二行标注两条对角线长度与差占比，超容差时追加 DIFF! 标记
+    // （diag_tol<=0 不启用对角线判定，仅标注长度）；
+    // rois 非空时把各检测区域也画到原图上（黄色闭合折线 + roiN 标注）
+    static cv::Mat createTuofangAnnotatedImage(
+        const cv::Mat& src_img,
+        const std::vector<OcrTfWgTuofangItem>& items,
+        const std::vector<OcrTfWgRoiDraw>& rois = {},
+        float diag_tol = 0.f);
+
     std::unique_ptr<InstanceSegmenter> char_seg_;    // 字符实例分割
     std::unique_ptr<Classifier> direction_cls_;      // 字符方向分类（可选）
     std::unique_ptr<OCRRecognizer> ocr_;
+    std::unique_ptr<SectionAngleChecker> tuofang_;   // 脱方检测：语义分割+直角判定（可选）
     OcrTfWgServerConfig config_;
 };
 

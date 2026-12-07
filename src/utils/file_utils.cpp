@@ -284,26 +284,24 @@ JHDeepCore::TiangangfujianServerConfig FileHelper::loadTiangangfujianConfig(cons
 }
 
 // ocr_tf_wg 任务 ROI 列表解析：roi1、roi2… 递增键名连续解析，直到缺失为止（数量不限）。
-// [[x1,y1],[x2,y2]] 两点正矩形 -> x,y,w,h（与 tiangangfujian 的 rois 解析一致）
-static std::vector<std::array<int, 4>> parseOcrTfWgRoiList(const YAML::Node& task_node)
+// 每个 roi 为顶点序列 [[x1,y1],[x2,y2],...]：2 点 = 两点正矩形（兼容旧格式）；
+// >=3 点 = 任意多边形（按顶点顺序闭合）
+static std::vector<JHDeepCore::OcrTfWgRoi> parseOcrTfWgRoiList(const YAML::Node& task_node)
 {
-    std::vector<std::array<int, 4>> rois;
+    std::vector<JHDeepCore::OcrTfWgRoi> rois;
     for (int ri = 1; ; ++ri) {
         std::string key = "roi" + std::to_string(ri);
         if (!task_node[key]) break;
         const YAML::Node& n = task_node[key];
-        if (!n.IsSequence() || n.size() != 2) break;
-        const YAML::Node& p1 = n[0];
-        const YAML::Node& p2 = n[1];
-        if (!p1.IsSequence() || p1.size() != 2 || !p2.IsSequence() || p2.size() != 2) break;
-        int x1 = p1[0].as<int>(), y1 = p1[1].as<int>();
-        int x2 = p2[0].as<int>(), y2 = p2[1].as<int>();
-        std::array<int, 4> roi = {0, 0, 0, 0};
-        roi[0] = std::min(x1, x2);
-        roi[1] = std::min(y1, y2);
-        roi[2] = std::abs(x2 - x1);
-        roi[3] = std::abs(y2 - y1);
-        rois.push_back(roi);
+        if (!n.IsSequence() || n.size() < 2) break;
+        JHDeepCore::OcrTfWgRoi roi;
+        bool ok = true;
+        for (const auto& p : n) {
+            if (!p.IsSequence() || p.size() != 2) { ok = false; break; }
+            roi.points.push_back({p[0].as<int>(), p[1].as<int>()});
+        }
+        if (!ok || roi.points.size() < 2) break;
+        rois.push_back(std::move(roi));
     }
     return rois;
 }
@@ -322,16 +320,30 @@ JHDeepCore::OcrTfWgServerConfig FileHelper::loadOcrTfWgConfig(const std::string&
     if (node["output"]) {
         cfg.result_dir = node["output"]["result_dir"].as<std::string>(cfg.result_dir);
         cfg.log_dir = node["output"]["log_dir"].as<std::string>(cfg.log_dir);
-        cfg.section_crop_dir = node["output"]["section_crop_dir"].as<std::string>("");
+        cfg.ocr_section_crop_dir = node["output"]["ocr_section_crop_dir"].as<std::string>("");
+        if (cfg.ocr_section_crop_dir.empty()) {
+            // 兼容旧配置键名
+            cfg.ocr_section_crop_dir = node["output"]["section_crop_dir"].as<std::string>("");
+        }
+        cfg.tuofang_section_crop_dir =
+            node["output"]["tuofang_section_crop_dir"].as<std::string>("");
+        cfg.wangang_section_crop_dir =
+            node["output"]["wangang_section_crop_dir"].as<std::string>("");
         cfg.char_crop_dir = node["output"]["char_crop_dir"].as<std::string>("");
     }
 
     if (node["models"]) {
-        cfg.det_model = node["models"]["det_model"].as<std::string>("");
         cfg.char_seg_model = node["models"]["char_seg_model"].as<std::string>("");
         cfg.direction_cls_model = node["models"]["direction_cls_model"].as<std::string>("");
         cfg.ocr_model = node["models"]["ocr_model"].as<std::string>("");
         cfg.ocr_label = node["models"]["ocr_label"].as<std::string>("");
+        cfg.tuofang_model = node["models"]["tuofang_model"].as<std::string>("");
+        cfg.tuofang_label = node["models"]["tuofang_label"].as<std::string>("");
+        cfg.tuofang_target_class_id = node["models"]["tuofang_target_class_id"].as<int>(1);
+        cfg.tuofang_angle_tolerance_deg =
+            node["models"]["tuofang_angle_tolerance_deg"].as<float>(8.0f);
+        cfg.tuofang_diagonal_diff_tolerance =
+            node["models"]["tuofang_diagonal_diff_tolerance"].as<float>(0.05f);
         cfg.dir_flip_conf_threshold = node["models"]["dir_flip_conf_threshold"].as<float>(0.0f);
         cfg.char_correction = node["models"]["char_correction"].as<bool>(false);
         cfg.char_dedup = node["models"]["char_dedup"].as<bool>(true);

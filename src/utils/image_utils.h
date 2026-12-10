@@ -27,6 +27,7 @@ struct CharAngleInfo {
 struct CharCropInfo {
     int center_x = 0;
     int center_y = 0;
+    float orig_center_y = 0.0f;  // 角度矫正前（断面原图坐标）的字符中心 y，用于确定阅读顺序
     cv::Rect bbox;   // 旋转后图像坐标系中的字符定位框
     cv::Mat image;
 };

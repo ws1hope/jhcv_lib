@@ -280,10 +280,14 @@ struct OcrTfWgServerConfig {
     float tuofang_angle_tolerance_deg = 8.0f;
     // 脱方对角线差判定：|d0-d1|/max(d0,d1) 超过该比例也判脱方告警；0=不启用
     float tuofang_diagonal_diff_tolerance = 0.05f;
-    // 方向分类判为"翻转(180)"时的置信度阈值；>0 时低于该值的字符不投翻转票。0=不过滤(默认)
+    // 方向分类（取面积最大的字符片段送模型一次）判为"翻转(180)"时的置信度阈值；
+    // >0 时低于该值按 0 度处理。0=不过滤(默认)
     float dir_flip_conf_threshold = 0.0f;
     // OCR 纠错开关：每段结果第 3 位固定 'T'；第 11 位限定 A/W/X，识别为其他字符（如 K）改为 'X'
     bool char_correction = false;
+    // OCR 置信度低时翻转重试：单个字符 OCR 置信度低于该值时翻转 180° 再识别一次，
+    // 取置信度更高的结果；0=不启用(默认)
+    float ocr_flip_retry_conf_threshold = 0.0f;
     // 字符重复定位去重开关：同一字符区域被定位为两个几乎重合的框时，保留置信度高的那个
     bool char_dedup = true;
     // 断面前缀投票纠错开关：检测出多个断面时，各断面 OCR 文本前 10 位逐位按多数投票统一

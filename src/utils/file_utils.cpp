@@ -346,6 +346,8 @@ JHDeepCore::OcrTfWgServerConfig FileHelper::loadOcrTfWgConfig(const std::string&
             node["models"]["tuofang_diagonal_diff_tolerance"].as<float>(0.05f);
         cfg.dir_flip_conf_threshold = node["models"]["dir_flip_conf_threshold"].as<float>(0.0f);
         cfg.char_correction = node["models"]["char_correction"].as<bool>(false);
+        cfg.ocr_flip_retry_conf_threshold =
+            node["models"]["ocr_flip_retry_conf_threshold"].as<float>(0.0f);
         cfg.char_dedup = node["models"]["char_dedup"].as<bool>(true);
         cfg.prefix_correction = node["models"]["prefix_correction"].as<bool>(true);
     }

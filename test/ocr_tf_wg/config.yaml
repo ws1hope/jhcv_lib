@@ -18,9 +18,10 @@ models:
   # 弯钢模型未上线，wangang 节点恒返回 NA（键名预留，当前配置不生效）
   # wangang_model: "models/ocr_tf_wg/wangang.onnx"
   char_correction: false   # OCR 纠错：第3位固定T；第11位限定AWX，识别为其他字符(如K)改为X
+  ocr_flip_retry_conf_threshold: 0.0   # 单字符 OCR 置信度低于该值时翻转180°再识别，取置信度高者；0=不启用
   char_dedup: true         # 字符重复定位去重：同一字符区域两个几乎重合的框，保留置信度高的
   prefix_correction: true  # 断面前缀投票纠错：多断面时前10位逐位按多数投票统一（业务上前10位一定相同）
-  dir_flip_conf_threshold: 0.0   # >0 时方向分类翻转置信度低于该值的字符不投翻转票；0=不过滤
+  dir_flip_conf_threshold: 0.0   # 方向分类（取面积最大的字符片段送模型一次）判为翻转时，置信度低于该值按0度处理；0=不过滤
 inference:
   device: "gpu"
 output:

@@ -19,6 +19,9 @@ struct OcrTfWgCharResult {
     cv::Mat image_after_flip;      // 方向矫正后（实际送 OCR 的字符 crop）
     int direction_flag = 0;        // 所属断面方向投票结果（0 或 180）
     std::string ocr_text;          // 该字符识别结果
+    float ocr_confidence = 0.f;    // OCR 置信度（翻转重试后取最终结果的置信度）
+    bool flip_retried = false;     // 是否触发过"置信度低 -> 翻转重试"
+    bool retry_won = false;        // 翻转重试结果是否胜出（采用翻转后的识别结果）
 };
 
 // 单个断面结果（penma 无断面检测模型，断面即配置的 ROI 区域本身；未配置 ROI 时为整图）
@@ -72,7 +75,7 @@ struct OcrTfWgWangangResult {
 };
 
 // 喷号 OCR pipeline（无断面检测模型）：penma ROI 裁剪图（未配置 ROI 时整图）直接送
-// 字符实例分割+角度矫正 -> 方向分类模型判向（逐字符分类 + 断面内多数投票；
+// 字符实例分割+角度矫正 -> 方向分类模型判向（取面积最大的字符片段单次分类；
 // 未配置模型时回退几何规则）矫正为 0 度 -> 逐字符 OCR -> 纠错/去重/前缀投票
 // 另含脱方检测 processTuofang（复用 section_angle 的 SectionAngleChecker，
 // 配置 tuofang_model 后生效）
@@ -119,9 +122,9 @@ private:
                               std::vector<CharCropInfo>& char_crops);
 
     // 方向判别（direction_cls_model 已配置时）：
-    // 逐字符送方向分类模型（class_id 0=正向,1=翻转180°），断面内多数投票；
-    // dir_flip_conf_threshold > 0 时，翻转置信度低于阈值的字符不投翻转票；
-    // 无有效投票或平票时默认 0 度
+    // 取面积最大的字符片段单独送方向分类模型一次（class_id 0=正向,1=翻转180°），
+    // 其分类结果作为整个断面的方向；不再逐字符分类投票。
+    // dir_flip_conf_threshold > 0 时，翻转判定置信度低于阈值按 0 度处理
     int classifyDirectionByModel(const std::vector<CharCropInfo>& char_crops);
 
     // 几何规则判向（direction_cls_model 未配置时的回退，同 tiangangfujian）：

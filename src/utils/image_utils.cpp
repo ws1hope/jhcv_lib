@@ -190,6 +190,9 @@ std::vector<CharCropInfo> ImageHelper::rotateAndRemapBBoxes(
         CharCropInfo crop_info;
         crop_info.center_x = (max_x + min_x) / 2;
         crop_info.center_y = (max_y + min_y) / 2;
+        // 矫正前字符中心 y（断面原图坐标：mask 最小外接矩形中心 + bbox 偏移）
+        crop_info.orig_center_y =
+            static_cast<float>(info.center_y + info.bbox_offset.y);
         crop_info.bbox = roi;
         crop_info.image = crop;
         crops.push_back(crop_info);

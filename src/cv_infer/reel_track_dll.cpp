@@ -44,6 +44,9 @@ const char *kMaxMissedExistFramesFile = "JHMVDetect_max_missed_exist_frames.txt"
 // hour: <dll dir>/CV_LOG/JHMVDetect_debug_YYYYMMDD_HH.log
 const char *kLogDirName = "CV_LOG";
 const char *kDebugLogPrefix = "JHMVDetect_debug";
+// Create this marker in the active log directory to capture incoming frames.
+const char *kInputDumpFlag = "capture_input.flag";
+const unsigned int kInputDumpSlots = 32;
 // Hourly log files older than this are deleted when a new file is opened.
 const int kDebugLogRetentionDays = 7;
 // Reel id daily-sequence state, stored in the same CV_LOG folder.
@@ -408,6 +411,52 @@ bool FileExists(const std::string &path)
            !std::filesystem::is_directory(path, ec);
 }
 
+// Called with g_mutex held. Save the caller's pixels before the pipeline can
+// mask the image or draw directly into its buffer.
+unsigned long long SaveInputFrame(unsigned char *input, int width, int height,
+                                  int bands)
+{
+    static unsigned long long next_frame = 1;
+    try {
+        static const std::string flag_path = JoinPath(DebugLogDir(), kInputDumpFlag);
+        if (!FileExists(flag_path)) return 0;
+
+        const std::string dir = JoinPath(DebugLogDir(), "input_frames");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            WriteDebugLog("[InputFrame] cannot create capture directory: " + dir);
+            return 0;
+        }
+
+        const unsigned long long frame = next_frame;
+        const auto slot = (frame - 1) % kInputDumpSlots;
+        const std::string path =
+            JoinPath(dir, "input_" + std::to_string(slot) + ".png");
+        const std::string pending_path = JoinPath(dir, "input_pending.png");
+        const cv::Mat view(height, width, CV_MAKETYPE(CV_8U, bands), input);
+        const cv::Mat image = view.clone();
+        if (!cv::imwrite(pending_path, image, {cv::IMWRITE_PNG_COMPRESSION, 1})) {
+            WriteDebugLog("[InputFrame] PNG write failed: " + path);
+            return 0;
+        }
+        std::filesystem::rename(pending_path, path, ec);
+        if (ec) {
+            WriteDebugLog("[InputFrame] cannot publish PNG: " + path +
+                          " error=" + ec.message());
+            return 0;
+        }
+
+        ++next_frame;
+        WriteDebugLog("[InputFrame] frame=" + std::to_string(frame) +
+                      " path=" + path);
+        return frame;
+    } catch (const std::exception &e) {
+        WriteDebugLog(std::string("[InputFrame] capture failed: ") + e.what());
+        return 0;
+    }
+}
+
 // Resolve the legacy model name against CWD first (legacy contract), then the
 // host exe directory and this DLL's directory. Sites often launch the C# app
 // from a shortcut/service whose CWD is not the exe directory.
@@ -718,6 +767,8 @@ static unsigned char *Detect2Impl(unsigned char *inputImage, int nWidth,
                   " h=" + std::to_string(srcImage.rows) +
                   " ch=" + std::to_string(srcImage.channels()));
 
+    const unsigned long long captured_frame =
+        SaveInputFrame(inputImage, nWidth, nHeight, nBandNum);
     try {
         WriteDebugLog("[Detect_2] pipeline detect start");
         if (!g_pipeline->detect(srcImage, input_params, output_params)) {
@@ -735,6 +786,14 @@ static unsigned char *Detect2Impl(unsigned char *inputImage, int nWidth,
         SetLastErrorMessage("detect unknown exception");
         WriteDebugLog("[Detect_2] detect unknown exception");
         return NULL;
+    }
+
+    if (captured_frame != 0) {
+        const int exist = output_params->exist_region_current_frame_boxCount;
+        const int leave = output_params->leave_region_current_frame_boxCount;
+        WriteDebugLog("[InputFrame] frame=" + std::to_string(captured_frame) +
+                      " exist=" + std::to_string(exist) +
+                      " leave=" + std::to_string(leave));
     }
 
     // Reel birth events into the bounded FIFO (one per born normal reel, so

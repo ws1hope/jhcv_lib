@@ -122,6 +122,14 @@ class ReelTrackPipeline {
     int prev_station_one_real_state_ = 0;
     int prev_station_two_real_state_ = 0;
     std::vector<std::pair<int, int>> prev_reels_;  // (中心x, 出生工位)
+    // 丢帧续跟：最近一次非空的存在区框 + 连续未检测到的处理帧数。
+    // C# 上一帧为 0（exist_prev_count==0）且未超过 kMaxMissedExistFrames 时，
+    // 用它做桥接匹配，避免单帧漏检导致同一盘卷被重新赋号。
+    std::vector<reelBoxMatch> last_exist_boxes_;
+    int missed_exist_frames_ = 0;
+    static constexpr int kMaxMissedExistFrames = 1;  // 最多桥接 1 个漏检帧
+    static constexpr int kBridgeMatchY = 30;         // 桥接匹配 y 阈值（px）
+    static constexpr int kBridgeMatchX = 50;         // 桥接匹配 x 阈值（px）
     // 盘卷唯一值（日期 + 当天序号）跟踪状态
     int reel_order_counter_ = 0;   // 当天已赋序号计数（跨天重置）
     std::string reel_id_date_;     // 当前日期 YYYYMMDD（用于跨天检测）

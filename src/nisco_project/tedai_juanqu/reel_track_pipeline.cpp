@@ -124,6 +124,9 @@ bool ReelTrackPipeline::init(const std::string &model_path, bool use_gpu,
     prev_station_one_real_state_ = 0;
     prev_station_two_real_state_ = 0;
     prev_reels_.clear();
+    // 丢帧续跟状态复位
+    last_exist_boxes_.clear();
+    missed_exist_frames_ = 0;
     // 赋号状态复位；持久化序号由 DLL 层通过 seedReelOrder 恢复
     reel_order_counter_ = 0;
     reel_id_date_.clear();
@@ -306,6 +309,19 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
     }
     std::sort(pre_frame_exist.begin(), pre_frame_exist.end(), boxMatchCmpYUp);
 
+    // ========== 丢帧续跟（桥接） ==========
+    // C# 上一帧为 0 时，如果 DLL 还记着刚才的盘卷且只漏了
+    // kMaxMissedExistFrames 帧，就用记忆框继续做匹配，避免同一盘卷因
+    // 单帧漏检被重新赋号。正常逐帧匹配（exist_prev_count > 0）行为不变。
+    bool bridge_prev = false;
+    if (exist_prev_count == 0 && !last_exist_boxes_.empty() &&
+        missed_exist_frames_ <= kMaxMissedExistFrames) {
+        pre_frame_exist = last_exist_boxes_;
+        std::sort(pre_frame_exist.begin(), pre_frame_exist.end(),
+                  boxMatchCmpYUp);
+        bridge_prev = true;
+    }
+
     std::vector<reelBoxMatch> pre_frame_leave;
     for (int i = 0; i < leave_prev_count; i++) {
         pre_frame_leave.push_back(input_params.boxs_leave_region_previous[i]);
@@ -338,7 +354,7 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
     std::vector<reelBoxMatch> boxs_leave_current;  // 离开区域内的盘卷
 
     // ========== 逻辑处理 ==========
-    if (exist_prev_count == 0) {  // 上一帧有效区域内无盘卷
+    if (exist_prev_count == 0 && !bridge_prev) {  // 上一帧有效区域内无盘卷
         if (left_points.empty()) {
             // 上一帧 0 当前帧 0：没有盘卷从打卷机出来
             station_one_panjuan_out_state0 = 0;
@@ -446,6 +462,10 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
                 pre_frame_exist[0].station_number;
         } else {
             // ========== 最近邻匹配（y 方向 + 线性运动估计） ==========
+            // 正常逐帧匹配沿用旧阈值 180（保持现有行为）；仅桥接匹配
+            // （漏 1 帧后用内部记忆续跟）使用更严格的 y/x 阈值，防止
+            // 把另一卷误认成刚才丢失的卷。
+            const int match_y_thresh = bridge_prev ? kBridgeMatchY : 180;
             std::vector<ReelDetObject> match_success_cur;
             std::vector<reelBoxMatch> match_success_prev;
             int count_number_sum = (int)left_points.size();
@@ -455,6 +475,12 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
                 int best_prev = -1;
                 for (int j = 0; j < (int)left_points.size(); j++) {
                     for (int k = 0; k < (int)pre_frame_exist.size(); k++) {
+                        // 桥接匹配额外限制横向偏差，避免同 y 不同 x 的卷串号
+                        if (bridge_prev &&
+                            std::abs(left_points[j].rect.x -
+                                     pre_frame_exist[k].x) >= kBridgeMatchX) {
+                            continue;
+                        }
                         // 上一帧运动距离的线性估计（y 方向）
                         int sport_dis =
                             (pre_frame_exist[k].y - pre_frame_exist[k].previous_y) / 2;
@@ -468,8 +494,8 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
                         }
                     }
                 }
-                // 像素距离阈值 180：匹配成功
-                if (min_distance < 180 && best_cur != -1 && best_prev != -1) {
+                // 匹配成功：正常 180px / 桥接 y 30px（并已限制 x 50px）
+                if (min_distance < match_y_thresh && best_cur != -1 && best_prev != -1) {
                     match_success_cur.push_back(left_points[best_cur]);
                     match_success_prev.push_back(pre_frame_exist[best_prev]);
                     left_points.erase(left_points.begin() + best_cur);
@@ -548,6 +574,13 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
         }
         for (int i = 0; i < leave_prev_count; i++) {
             prev_candidates.push_back(input_params.boxs_leave_region_previous[i]);
+        }
+        // 桥接帧：C# 上一帧为 0，用 DLL 内部记忆补上，保证漏检那一帧
+        // 正好越过分钢线的盘卷仍能继承号码、正常产生离开事件。
+        if (bridge_prev) {
+            for (const auto &prev_box : last_exist_boxes_) {
+                prev_candidates.push_back(prev_box);
+            }
         }
         std::vector<bool> candidate_used(prev_candidates.size(), false);
         for (auto &leave_box : boxs_leave_current) {
@@ -817,6 +850,19 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
          i < (int)boxs_leave_current.size();
          i++) {
         output_params->boxs_leave_region_current[i] = boxs_leave_current[i];
+    }
+
+    // ========== 丢帧续跟记忆更新 ==========
+    // 本帧有卷：记住最终输出框（含工位/号码/上一帧坐标），missed 清零；
+    // 本帧无卷：累计漏帧数，超过 kMaxMissedExistFrames 后清空记忆。
+    if (exist_region_current_frame_boxCount0 > 0) {
+        const int keep = std::min(exist_region_current_frame_boxCount0,
+                                  (int)boxs_exist_current.size());
+        last_exist_boxes_.assign(boxs_exist_current.begin(),
+                                 boxs_exist_current.begin() + keep);
+        missed_exist_frames_ = 0;
+    } else if (++missed_exist_frames_ > kMaxMissedExistFrames) {
+        last_exist_boxes_.clear();
     }
 
     // ========== 位置快照（本帧全量：存在区 + 离开区已带号的在跟盘卷） ==========

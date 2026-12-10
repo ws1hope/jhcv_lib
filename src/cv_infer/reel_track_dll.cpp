@@ -38,6 +38,8 @@ std::string g_last_error;
 
 // Legacy model path: relative to the process working directory.
 const char *kModelPath = "panjuan_best_location.onnx";
+// Optional file next to the DLL, read at pipeline initialization.
+const char *kMaxMissedExistFramesFile = "JHMVDetect_max_missed_exist_frames.txt";
 // Debug logs are written to a CV_LOG folder next to the DLL, one file per
 // hour: <dll dir>/CV_LOG/JHMVDetect_debug_YYYYMMDD_HH.log
 const char *kLogDirName = "CV_LOG";
@@ -131,6 +133,22 @@ std::string JoinPath(const std::string &dir, const std::string &name)
     return (std::filesystem::path(dir) / name).string();
 }
 
+#ifdef _WIN32
+std::string DllDirectory()
+{
+    HMODULE module = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)&DllDirectory, &module)) {
+        return {};
+    }
+    char path[MAX_PATH] = {0};
+    const DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    return DirectoryOfFile(path);
+}
+#endif
+
 bool CanWriteFile(const std::string &path)
 {
     std::ofstream fout(path, std::ios::app);
@@ -146,15 +164,9 @@ std::string PickWritableLogDir()
     std::vector<std::string> candidates;
 
 #ifdef _WIN32
-    HMODULE hModule = NULL;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCSTR)&PickWritableLogDir, &hModule)) {
-        char dllPath[MAX_PATH] = {0};
-        if (GetModuleFileNameA(hModule, dllPath, MAX_PATH) > 0) {
-            candidates.push_back(
-                JoinPath(DirectoryOfFile(dllPath), kLogDirName));
-        }
+    const std::string dll_dir = DllDirectory();
+    if (!dll_dir.empty()) {
+        candidates.push_back(JoinPath(dll_dir, kLogDirName));
     }
 
     char exePath[MAX_PATH] = {0};
@@ -276,6 +288,34 @@ void WriteDebugLog(const std::string &msg)
     fout << stamp << msg << std::endl;
 }
 
+int LoadMaxMissedExistFrames()
+{
+    constexpr int default_value =
+        JHDeepCore::Pipeline::ReelTrackPipeline::kDefaultMaxMissedExistFrames;
+#ifdef _WIN32
+    const std::string dll_dir = DllDirectory();
+    if (dll_dir.empty()) {
+        WriteDebugLog("[Init] cannot locate DLL directory for tracking config");
+        return default_value;
+    }
+#else
+    const std::string dll_dir;
+#endif
+    const std::string path = JoinPath(dll_dir, kMaxMissedExistFramesFile);
+    std::ifstream config(path);
+    if (!config.is_open()) {
+        WriteDebugLog("[Init] tracking config unavailable, using default: " + path);
+        return default_value;
+    }
+
+    int value = 0;
+    if ((config >> value) && value >= 0 && (config >> std::ws).eof()) {
+        return value;
+    }
+    WriteDebugLog("[Init] tracking config invalid, using default: " + path);
+    return default_value;
+}
+
 // Reel id persistence: "<YYYYMMDD> <seq>" in the log directory, so a process
 // restart on the same day continues numbering instead of resetting to _001.
 std::string ReelSeqStatePath()
@@ -390,19 +430,14 @@ std::string ResolveModelPath()
         WriteDebugLog("[Init] model not in exe dir: " + p);
     }
 
-    HMODULE hModule = NULL;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCSTR)&ResolveModelPath, &hModule)) {
-        char dllPath[MAX_PATH] = {0};
-        if (GetModuleFileNameA(hModule, dllPath, MAX_PATH) > 0) {
-            std::string p = DirectoryOfFile(dllPath) + "\\" + kModelPath;
-            if (FileExists(p)) {
-                WriteDebugLog("[Init] model found in DLL dir: " + p);
-                return p;
-            }
-            WriteDebugLog("[Init] model not in DLL dir: " + p);
+    const std::string dll_dir = DllDirectory();
+    if (!dll_dir.empty()) {
+        std::string p = JoinPath(dll_dir, kModelPath);
+        if (FileExists(p)) {
+            WriteDebugLog("[Init] model found in DLL dir: " + p);
+            return p;
         }
+        WriteDebugLog("[Init] model not in DLL dir: " + p);
     }
 #endif
 
@@ -444,8 +479,11 @@ bool InitPipelineLocked()
                   " sizeof(OutputResult)=" +
                   std::to_string(sizeof(OutputResultReelExportTargetTrack)));
 
-    std::unique_ptr<JHDeepCore::Pipeline::ReelTrackPipeline> pipeline(
-        new JHDeepCore::Pipeline::ReelTrackPipeline());
+    const int max_missed_exist_frames = LoadMaxMissedExistFrames();
+    WriteDebugLog("[Init] max_missed_exist_frames=" +
+                  std::to_string(max_missed_exist_frames));
+    auto pipeline = std::make_unique<JHDeepCore::Pipeline::ReelTrackPipeline>(
+        max_missed_exist_frames);
 
     // 新一轮 Init 清空离开事件队列与绘制摘要缓存
     g_leave_events.clear();

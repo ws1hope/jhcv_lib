@@ -70,7 +70,11 @@ class ReelTrackPipeline {
     // 保证进程重启后同一天不回退到 _001。
     using ReelIdCallback = std::function<void(const std::string& date, int seq)>;
 
-    ReelTrackPipeline() = default;
+    static constexpr int kDefaultMaxMissedExistFrames = 2;
+
+    explicit ReelTrackPipeline(
+        int max_missed_exist_frames = kDefaultMaxMissedExistFrames)
+        : max_missed_exist_frames_(max_missed_exist_frames) {}
     ~ReelTrackPipeline() = default;
 
     // model_path 需配套同名 YAML（task_type: detection 等，见 reel_infer.h）
@@ -123,11 +127,10 @@ class ReelTrackPipeline {
     int prev_station_two_real_state_ = 0;
     std::vector<std::pair<int, int>> prev_reels_;  // (中心x, 出生工位)
     // 丢帧续跟：最近一次非空的存在区框 + 连续未检测到的处理帧数。
-    // C# 上一帧为 0（exist_prev_count==0）且未超过 kMaxMissedExistFrames 时，
-    // 用它做桥接匹配，避免单帧漏检导致同一盘卷被重新赋号。
+    // C# 回传的上一帧为空且漏帧数未超过配置上限时，使用记忆框续跟。
     std::vector<reelBoxMatch> last_exist_boxes_;
     int missed_exist_frames_ = 0;
-    static constexpr int kMaxMissedExistFrames = 1;  // 最多桥接 1 个漏检帧
+    const int max_missed_exist_frames_;  // 0 表示关闭丢帧续跟
     static constexpr int kBridgeMatchY = 30;         // 桥接匹配 y 阈值（px）
     static constexpr int kBridgeMatchX = 50;         // 桥接匹配 x 阈值（px）
     // 盘卷唯一值（日期 + 当天序号）跟踪状态

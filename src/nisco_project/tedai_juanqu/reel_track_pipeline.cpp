@@ -310,12 +310,11 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
     std::sort(pre_frame_exist.begin(), pre_frame_exist.end(), boxMatchCmpYUp);
 
     // ========== 丢帧续跟（桥接） ==========
-    // C# 上一帧为 0 时，如果 DLL 还记着刚才的盘卷且只漏了
-    // kMaxMissedExistFrames 帧，就用记忆框继续做匹配，避免同一盘卷因
-    // 单帧漏检被重新赋号。正常逐帧匹配（exist_prev_count > 0）行为不变。
+    // C# 上一帧为 0 时，如果 DLL 还记着盘卷且漏帧数未超过配置上限，
+    // 就用记忆框续跟，避免短暂漏检后重新赋号。
     bool bridge_prev = false;
-    if (exist_prev_count == 0 && !last_exist_boxes_.empty() &&
-        missed_exist_frames_ <= kMaxMissedExistFrames) {
+    if (max_missed_exist_frames_ > 0 && exist_prev_count == 0 &&
+        !last_exist_boxes_.empty()) {
         pre_frame_exist = last_exist_boxes_;
         std::sort(pre_frame_exist.begin(), pre_frame_exist.end(),
                   boxMatchCmpYUp);
@@ -463,7 +462,7 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
         } else {
             // ========== 最近邻匹配（y 方向 + 线性运动估计） ==========
             // 正常逐帧匹配沿用旧阈值 180（保持现有行为）；仅桥接匹配
-            // （漏 1 帧后用内部记忆续跟）使用更严格的 y/x 阈值，防止
+            // （用内部记忆续跟）使用更严格的 y/x 阈值，防止
             // 把另一卷误认成刚才丢失的卷。
             const int match_y_thresh = bridge_prev ? kBridgeMatchY : 180;
             std::vector<ReelDetObject> match_success_cur;
@@ -854,15 +853,17 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
 
     // ========== 丢帧续跟记忆更新 ==========
     // 本帧有卷：记住最终输出框（含工位/号码/上一帧坐标），missed 清零；
-    // 本帧无卷：累计漏帧数，超过 kMaxMissedExistFrames 后清空记忆。
+    // 本帧无卷：累计漏帧数，超过配置上限后清空记忆。
     if (exist_region_current_frame_boxCount0 > 0) {
         const int keep = std::min(exist_region_current_frame_boxCount0,
                                   (int)boxs_exist_current.size());
         last_exist_boxes_.assign(boxs_exist_current.begin(),
                                  boxs_exist_current.begin() + keep);
         missed_exist_frames_ = 0;
-    } else if (++missed_exist_frames_ > kMaxMissedExistFrames) {
+    } else if (missed_exist_frames_ >= max_missed_exist_frames_) {
         last_exist_boxes_.clear();
+    } else {
+        ++missed_exist_frames_;
     }
 
     // ========== 位置快照（本帧全量：存在区 + 离开区已带号的在跟盘卷） ==========

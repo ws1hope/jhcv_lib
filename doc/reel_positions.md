@@ -76,3 +76,4 @@ for (int i = 0; i < n; i++)
 - DLL 为 x64，C# 进程必须 64 位
 - 快照只在内存中，进程重启清空（重启后盘卷重新赋号）
 - 排查：快照条数应与日志 `[Draw] ... with_id=..` 一致；`[ReelBirth]` 起该卷进快照，`[ReelEvent] leave` 后消失
+- 快照内容变化时 DLL 会写一行 `[ReelPos] count=.. exist=[id(x,y),..] leave=[id(x,y),..]`，可直接核对每一帧快照里的 reel_id 与中心坐标

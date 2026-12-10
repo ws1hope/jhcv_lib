@@ -38,9 +38,13 @@ std::string g_last_error;
 
 // Legacy model path: relative to the process working directory.
 const char *kModelPath = "panjuan_best_location.onnx";
-// Legacy debug log file name (kept for site troubleshooting familiarity).
-const char *kDebugLog = "JHMVDetect_debug.log";
-// Reel id daily-sequence state, stored next to the debug log.
+// Debug logs are written to a CV_LOG folder next to the DLL, one file per
+// hour: <dll dir>/CV_LOG/JHMVDetect_debug_YYYYMMDD_HH.log
+const char *kLogDirName = "CV_LOG";
+const char *kDebugLogPrefix = "JHMVDetect_debug";
+// Hourly log files older than this are deleted when a new file is opened.
+const int kDebugLogRetentionDays = 7;
+// Reel id daily-sequence state, stored in the same CV_LOG folder.
 const char *kReelSeqFile = "JHMVDetect_reel_seq.txt";
 // Upper bound of pending reel-leave events (oldest dropped when full).
 const size_t kMaxLeaveEvents = 64;
@@ -63,6 +67,8 @@ static_assert(sizeof(ReelPositionEvent) == 48,
               "ReelPositionEvent must stay 48 bytes to match the C# side");
 // Last logged draw summary (only logged when it changes).
 std::string g_last_draw_summary;
+// Last logged position-snapshot summary (only logged when it changes).
+std::string g_last_pos_summary;
 
 void SetLastErrorMessage(const std::string &msg)
 {
@@ -79,22 +85,38 @@ void SetLastErrorMessage(const char *msg)
     g_last_error = msg;
 }
 
-std::string Timestamp()
+// Current local time + milliseconds in one call, so the log timestamp and the
+// hourly file name are always derived from the same instant (no midnight race).
+void LocaltimeNow(std::tm &tmv, long long &ms)
 {
     using namespace std::chrono;
     auto now = system_clock::now();
-    auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
+    ms = duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000;
     std::time_t t = system_clock::to_time_t(now);
-    std::tm tmv = {};
+    tmv = {};
 #ifdef _WIN32
     localtime_s(&tmv, &t);
 #else
     localtime_r(&t, &tmv);
 #endif
+}
+
+std::string FormatTimestamp(const std::tm &tmv, long long ms)
+{
     char buf[40];
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%03d",
                   tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)ms.count());
+                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)ms);
+    return std::string(buf);
+}
+
+// Hourly log file name: JHMVDetect_debug_YYYYMMDD_HH.log
+std::string DebugLogFileName(const std::tm &tmv)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s_%04d%02d%02d_%02d.log",
+                  kDebugLogPrefix, tmv.tm_year + 1900, tmv.tm_mon + 1,
+                  tmv.tm_mday, tmv.tm_hour);
     return std::string(buf);
 }
 
@@ -115,85 +137,150 @@ bool CanWriteFile(const std::string &path)
     return fout.is_open();
 }
 
-// Pick a writable log path. Prefer the exe dir (easy to find), then the DLL
-// dir, CWD (legacy), %TEMP%, and finally C:\ProgramData\JHMVDetect. A Windows
-// service/shortcut often has CWD=C:\Windows\System32, which would silently
-// lose the legacy log.
-std::string PickWritableLogPath()
+// Create <candidate>/CV_LOG (if needed) and test whether the current hourly
+// log file can be opened there. Candidates are tried in order and the first
+// writable one wins. The DLL directory is preferred, because that is where
+// field staff expect the logs.
+std::string PickWritableLogDir()
 {
     std::vector<std::string> candidates;
 
 #ifdef _WIN32
-    char exePath[MAX_PATH] = {0};
-    if (GetModuleFileNameA(NULL, exePath, MAX_PATH) > 0) {
-        candidates.push_back(JoinPath(DirectoryOfFile(exePath), kDebugLog));
-    }
-
     HMODULE hModule = NULL;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCSTR)&PickWritableLogPath, &hModule)) {
+                           (LPCSTR)&PickWritableLogDir, &hModule)) {
         char dllPath[MAX_PATH] = {0};
         if (GetModuleFileNameA(hModule, dllPath, MAX_PATH) > 0) {
-            candidates.push_back(JoinPath(DirectoryOfFile(dllPath), kDebugLog));
+            candidates.push_back(
+                JoinPath(DirectoryOfFile(dllPath), kLogDirName));
         }
     }
 
-    candidates.push_back(kDebugLog);  // relative to CWD (legacy fallback)
+    char exePath[MAX_PATH] = {0};
+    if (GetModuleFileNameA(NULL, exePath, MAX_PATH) > 0) {
+        candidates.push_back(JoinPath(DirectoryOfFile(exePath), kLogDirName));
+    }
+
+    candidates.push_back(std::string(kLogDirName));  // relative to CWD
 
     char tempPath[MAX_PATH] = {0};
     if (GetTempPathA(MAX_PATH, tempPath) > 0) {
-        candidates.push_back(JoinPath(tempPath, kDebugLog));
+        candidates.push_back(JoinPath(tempPath, kLogDirName));
     }
-    candidates.push_back(std::string("C:\\ProgramData\\JHMVDetect\\") + kDebugLog);
+    candidates.push_back(std::string("C:\\ProgramData\\JHMVDetect\\") +
+                         kLogDirName);
 #else
-    candidates.push_back(kDebugLog);
-    candidates.push_back("/tmp/JHMVDetect_debug.log");
+    candidates.push_back(std::string(kLogDirName));
+    candidates.push_back(std::string("/tmp/") + kLogDirName);
 #endif
 
-    for (const std::string &p : candidates) {
+    // Probe with the current hourly file name; this also creates an empty log
+    // file in the winning directory (the header is written on first use).
+    std::tm tmv = {};
+    long long ms = 0;
+    LocaltimeNow(tmv, ms);
+    const std::string probe_name = DebugLogFileName(tmv);
+
+    for (const std::string &dir : candidates) {
         std::error_code ec;
-        std::filesystem::path parent = std::filesystem::path(p).parent_path();
-        if (!parent.empty()) {
-            std::filesystem::create_directories(parent, ec);
-        }
-        if (CanWriteFile(p)) {
-            return p;
+        std::filesystem::create_directories(dir, ec);
+        if (CanWriteFile(JoinPath(dir, probe_name))) {
+            return dir;
         }
     }
-    return kDebugLog;
+    // Last resort: current working directory, keeps logs instead of losing
+    // them entirely when every candidate folder is read-only.
+    return std::string();
 }
 
-// Chosen log path (picked once, then cached). Reused so the reel-seq state
-// file lands in the same directory, which is already proven writable.
-const std::string &DebugLogPath()
+// Chosen log directory (picked once, then cached). The reel-seq state file
+// lives here too, so the daily sequence survives log rotation.
+const std::string &DebugLogDir()
 {
-    static const std::string path = PickWritableLogPath();
-    return path;
+    static const std::string dir = PickWritableLogDir();
+    return dir;
+}
+
+std::string DebugLogPathAt(const std::tm &tmv)
+{
+    return JoinPath(DebugLogDir(), DebugLogFileName(tmv));
+}
+
+// Delete hourly logs older than kDebugLogRetentionDays. Only files matching
+// JHMVDetect_debug_*.log are considered, so anything else (including the old
+// single-file JHMVDetect_debug.log) is left untouched.
+void CleanupOldDebugLogs()
+{
+    const std::string &dir = DebugLogDir();
+    if (dir.empty()) return;  // CWD fallback: do not scan the whole directory
+    std::error_code ec;
+    const std::string prefix = std::string(kDebugLogPrefix) + "_";
+    const std::string suffix = ".log";
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const auto max_age = std::chrono::hours(24 * kDebugLogRetentionDays);
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec)) continue;
+        const std::string name = it->path().filename().string();
+        if (name.size() <= prefix.size() + suffix.size()) continue;
+        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+        if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) !=
+            0) {
+            continue;
+        }
+        const auto mtime = it->last_write_time(file_ec);
+        if (file_ec) continue;
+        if (now - mtime <= max_age) continue;
+        std::error_code rm_ec;
+        std::filesystem::remove(it->path(), rm_ec);
+    }
 }
 
 void WriteDebugLog(const std::string &msg)
 {
     static std::mutex log_mutex;
-    static bool wrote_header = false;
+    static std::string current_file;   // hourly file written last
+    static bool write_header = false;  // pending header for the current file
     std::lock_guard<std::mutex> lock(log_mutex);
-    const std::string &log_path = DebugLogPath();
+
+    std::tm tmv = {};
+    long long ms = 0;
+    LocaltimeNow(tmv, ms);
+    const std::string log_name = DebugLogFileName(tmv);
+    const std::string log_path = DebugLogPathAt(tmv);
+
+    // New hour: rotate to the new file and prune expired logs once.
+    if (log_name != current_file) {
+        current_file = log_name;
+        CleanupOldDebugLogs();
+        // Header is written once per file. Skip it when the file already has
+        // content (another process or a restart in the same hour).
+        std::error_code size_ec;
+        const bool has_content =
+            std::filesystem::exists(log_path, size_ec) && !size_ec &&
+            std::filesystem::file_size(log_path, size_ec) > 0;
+        write_header = !has_content;
+    }
+
     std::ofstream fout(log_path, std::ios::app);
     if (!fout.is_open()) {
         return;
     }
-    if (!wrote_header) {
-        fout << "[" << Timestamp() << "] [log] path=" << log_path << std::endl;
-        wrote_header = true;
+    const std::string stamp = "[" + FormatTimestamp(tmv, ms) + "] ";
+    if (write_header) {
+        fout << stamp << "[log] path=" << log_path << std::endl;
+        write_header = false;
     }
-    fout << "[" << Timestamp() << "] " << msg << std::endl;
+    fout << stamp << msg << std::endl;
 }
 
-// Reel id persistence: "<YYYYMMDD> <seq>" next to the debug log, so a process
+// Reel id persistence: "<YYYYMMDD> <seq>" in the log directory, so a process
 // restart on the same day continues numbering instead of resetting to _001.
 std::string ReelSeqStatePath()
 {
-    std::string dir = DirectoryOfFile(DebugLogPath());
+    const std::string &dir = DebugLogDir();
     if (dir.empty()) return std::string(kReelSeqFile);
     return JoinPath(dir, kReelSeqFile);
 }
@@ -365,6 +452,7 @@ bool InitPipelineLocked()
     g_birth_events.clear();
     g_positions.clear();
     g_last_draw_summary.clear();
+    g_last_pos_summary.clear();
 
     // Restore the persisted daily sequence before the first detect: the
     // callback saves it again on every reel birth.
@@ -722,6 +810,30 @@ static unsigned char *Detect2Impl(unsigned char *inputImage, int nWidth,
             evt.time_ms = now_ms;
             g_positions.push_back(evt);
         }
+
+        // Snapshot summary (one line whenever the content changes): makes the
+        // MV_SDK_GetReelPositions results visible in the field log so a reel
+        // id can be traced frame by frame (exist region first, then leave).
+        std::string summary = "count=" + std::to_string(g_positions.size());
+        std::string exist_part;
+        std::string leave_part;
+        for (const auto &evt : g_positions) {
+            const std::string item =
+                std::to_string(evt.reel_id) + "(" + std::to_string(evt.x) +
+                "," + std::to_string(evt.y) + ")";
+            std::string &part = (evt.region == 0) ? exist_part : leave_part;
+            if (!part.empty()) part += ",";
+            part += item;
+        }
+        summary += " exist=[" +
+                   (exist_part.empty() ? std::string("<none>") : exist_part) +
+                   "] leave=[" +
+                   (leave_part.empty() ? std::string("<none>") : leave_part) +
+                   "]";
+        if (summary != g_last_pos_summary) {
+            g_last_pos_summary = summary;
+            WriteDebugLog("[ReelPos] " + summary);
+        }
     }
 
     unsigned char *outputResultImage = MatToUchar(srcImage);
@@ -860,6 +972,7 @@ MV_SDK_ReelExportTargetTrack_Destroy(void)
         g_birth_events.clear();
         g_positions.clear();
         g_last_draw_summary.clear();
+        g_last_pos_summary.clear();
         WriteDebugLog("[Destroy] pipeline released");
     } catch (...) {
         // never let an exception cross the DLL boundary

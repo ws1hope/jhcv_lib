@@ -18,10 +18,13 @@ struct OcrTfWgCharResult {
     cv::Mat image_before_flip;     // 方向矫正前（旋转矫正后的原始字符 crop）
     cv::Mat image_after_flip;      // 方向矫正后（实际送 OCR 的字符 crop）
     int direction_flag = 0;        // 所属断面方向投票结果（0 或 180）
-    std::string ocr_text;          // 该字符识别结果
-    float ocr_confidence = 0.f;    // OCR 置信度（翻转重试后取最终结果的置信度）
+    std::string ocr_text;          // 该字符识别结果（重试时取置信度高的一次）
+    float ocr_confidence = 0.f;    // 原始朝向 OCR 置信度（未重试即最终结果的置信度）
+    float retry_confidence = -1.f; // 翻转180°重试的 OCR 置信度；-1=未触发重试
     bool flip_retried = false;     // 是否触发过"置信度低 -> 翻转重试"
     bool retry_won = false;        // 翻转重试结果是否胜出（采用翻转后的识别结果）
+    int center_y = 0;              // 矫正后字符中心 y（阅读顺序排序键）
+    float orig_center_y = 0.f;     // 矫正前字符中心 y（仅展示/排查用）
 };
 
 // 单个断面结果（penma 无断面检测模型，断面即配置的 ROI 区域本身；未配置 ROI 时为整图）

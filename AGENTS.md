@@ -87,33 +87,23 @@ No test framework. Each subdirectory under `test/` has a standalone `main.cpp` t
 
 This workflow is mandatory whenever an agent actually changes project code in this repository. Do not mark a task complete until every applicable step below has succeeded.
 
+**Issue tracking is out of scope: never read, write, create, commit or push any `issue-tracking` repository** (e.g. `issues.md` / `resolved.md`). That includes the historical macOS path `/Users/wangsen/Documents/GitHub/issue-tracking`. Only this project repository is touched.
+
 ### Scope and safety
 
-- Record only changes that were actually completed. Do not add planned, speculative, or attempted-only work to the resolved summary.
-- Preserve all existing history in `/Users/wangsen/Documents/GitHub/issue-tracking/jhcv_lib/issues.md` and `/Users/wangsen/Documents/GitHub/issue-tracking/jhcv_lib/resolved.md`; append new records and never replace or rewrite older entries.
+- Only commit changes that were actually completed. Do not include planned, speculative, or attempted-only work.
 - Do not stage unrelated user changes. Stage explicit paths only; never use `git add .` or `git add -A` without first proving every included change belongs to the current task.
 - Before each commit, inspect `git status --short` and the relevant staged and unstaged diffs. Use `git diff` and `git diff --cached` to verify the exact contents.
-- Never create an empty or meaningless commit. If no project code was changed, do not add a resolved entry merely to manufacture a commit.
+- Never create an empty or meaningless commit. If no project code was changed, do not commit.
 
 ### Required sequence
 
 1. Finish the requested project-code change and run the relevant formatter, build, tests, or other verification available in the current environment.
-2. **Obtain explicit user approval for the completed change first** (present a concise summary/diff; per the approval gate in `CLAUDE.md`, do not commit or push without it). Then, in `/Users/wangsen/Documents/GitHub/jhcv_lib`, inspect the diff, stage only files belonging to the task, inspect the staged diff, and commit the project change first.
-3. Capture the full project commit hash with `git rev-parse HEAD`. Never guess it or use a pre-commit hash.
-4. Add one truthful resolved record to the two tracking files without altering historical records:
-   - Append exactly one index row to the Markdown table immediately below `## 已解决汇总`. The table columns must remain `日期 | 问题 | 解决办法`.
-   - Keep the index row concise. Its `解决办法` cell must be a clickable cross-file link in the form `[查看详情](resolved.md#resolved-YYYYMMDD-short-english-id)`. Never write plain text such as `详见下条`, and never put detailed records in `issues.md`.
-   - Append the corresponding detailed record to the sibling file `/Users/wangsen/Documents/GitHub/issue-tracking/jhcv_lib/resolved.md`. Before it, add an explicit HTML anchor such as `<a id="resolved-YYYYMMDD-short-english-id"></a>`, followed by a stable, unique Markdown level-two heading such as `## YYYY-MM-DD · 问题简述`.
-   - Anchor IDs may contain only lowercase ASCII letters, digits, and hyphens. Use the form `resolved-YYYYMMDD-short-english-id`, ensure it is unique within `resolved.md`, and make the link target in `issues.md` match it exactly.
-   - The detailed record must contain `问题`, `修改文件`, `解决方案`, `验证结果`, and the corresponding full `jhcv_lib` project `commit hash`. List only the key project files and record actual verification results; do not invent successful checks.
-   - Before saving, verify that the new row is inside the table, `issues.md` contains no expanded detailed record, the anchor is unique, and the cross-file link and anchor text are identical.
-5. In `/Users/wangsen/Documents/GitHub/issue-tracking`, inspect the diff, stage only `jhcv_lib/issues.md` and `jhcv_lib/resolved.md`, inspect the staged diff, and commit the tracking update.
-6. Confirm both commits exist and both repositories have no task-related uncommitted changes. Report both commit hashes in the final response.
-
-The two commits are intentionally separate: use the project commit hash in the tracking entry, then commit that entry in the issue-tracking repository. If the issue-tracking file cannot be updated or its repository cannot be committed, state the blocker and do **not** claim that the workflow or task is complete.
+2. **Obtain explicit user approval for the completed change first** (present a concise summary/diff; per the approval gate in `CLAUDE.md`, do not commit or push without it). Then inspect the diff, stage only files belonging to the task, inspect the staged diff, and commit the project change.
+3. Push the commit only when the user asked for it, and report the full commit hash (`git rev-parse HEAD`) plus actual verification results in the final response.
+4. Confirm the working tree has no task-related uncommitted changes before reporting completion.
 
 ### Commit messages
 
-- Project repository: use a concise Conventional Commit-style subject such as `fix(scope): ...`, `feat(scope): ...`, `refactor(scope): ...`, `test(scope): ...`, or `docs(scope): ...`.
-- Issue-tracking repository: use `docs(jhcv_lib): 记录<本次问题的简短说明>`.
+- Use a concise Conventional Commit-style subject such as `fix(scope): ...`, `feat(scope): ...`, `refactor(scope): ...`, `test(scope): ...`, or `docs(scope): ...`.
 - Subjects must describe the actual change; avoid generic messages such as `update`, `changes`, `AI update`, or `fix issue`.

@@ -17,12 +17,12 @@ struct OcrTfWgCharResult {
     cv::Rect bbox_on_rotated;      // 字符框在矫正图上的 ROI
     cv::Mat image_before_flip;     // 方向矫正前（旋转矫正后的原始字符 crop）
     cv::Mat image_after_flip;      // 方向矫正后（实际送 OCR 的字符 crop）
-    int direction_flag = 0;        // 所属断面方向投票结果（0 或 180）
-    std::string ocr_text;          // 该字符识别结果（重试时取置信度高的一次）
-    float ocr_confidence = 0.f;    // 原始朝向 OCR 置信度（未重试即最终结果的置信度）
-    float retry_confidence = -1.f; // 翻转180°重试的 OCR 置信度；-1=未触发重试
-    bool flip_retried = false;     // 是否触发过"置信度低 -> 翻转重试"
-    bool retry_won = false;        // 翻转重试结果是否胜出（采用翻转后的识别结果）
+    int direction_flag = 0;        // 所属断面最终方向（0 或 180）
+    std::string ocr_text;          // 该字符识别结果（取最终方向那一版）
+    float ocr_confidence = 0.f;    // 最终方向（实际送 OCR 方向）的置信度
+    float retry_confidence = -1.f; // 反方向(180°相悖)的置信度；-1=未识别该方向
+    bool flip_retried = false;     // 是否也识别了反方向（ocr_flip_retry_conf_threshold>0）
+    bool retry_won = false;        // 反方向置信度高于最终方向（该块与断面方向不一致）
     int center_y = 0;              // 矫正后字符中心 y（阅读顺序排序键）
     float orig_center_y = 0.f;     // 矫正前字符中心 y（仅展示/排查用）
 };
@@ -33,7 +33,11 @@ struct OcrTfWgSectionResult {
     int roi_index = 0;             // 所属全局 ROI 编号（1-N，未配置 ROI 时为 0）
     cv::Mat section_image;         // 断面裁剪图（送字符分割的输入）
     cv::Mat rotated_image;         // 角度矫正后的断面图
-    int direction_flag = 0;        // 断面方向投票结果（0 或 180）
+    int direction_flag = 0;        // 断面最终方向（0 或 180）
+    bool dir_fixed = false;        // 方向是否被 OCR 双向投票纠正过（覆盖了模型结论）
+    int vote_180 = 0;              // 支持 180° 的块数
+    int vote_0 = 0;                // 支持 0° 的块数
+    int vote_total = 0;            // 参与投票的块数（0=未启用双向识别/无可投票块）
     std::vector<OcrTfWgCharResult> chars;  // 按阅读顺序排列（180 度时顺序反转）
     std::string ocr_text;          // 各字符 OCR 结果按顺序拼接
 };
@@ -79,7 +83,9 @@ struct OcrTfWgWangangResult {
 
 // 喷号 OCR pipeline（无断面检测模型）：penma ROI 裁剪图（未配置 ROI 时整图）直接送
 // 字符实例分割+角度矫正 -> 方向分类模型判向（取面积最大的字符片段单次分类；
-// 未配置模型时回退几何规则）矫正为 0 度 -> 逐字符 OCR -> 纠错/去重/前缀投票
+// 未配置模型时回退几何规则）-> 逐字符 OCR（ocr_flip_retry_conf_threshold>0 时
+// 每个片段 0°/180° 各识别一次，用置信度投票纠正方向）-> 按最终方向排序拼接
+// -> 纠错/去重/前缀投票
 // 另含脱方检测 processTuofang（复用 section_angle 的 SectionAngleChecker，
 // 配置 tuofang_model 后生效）
 class OcrTfWgPipeline {

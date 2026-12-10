@@ -514,116 +514,139 @@ void OcrTfWgPipeline::processRegion(const cv::Mat& region_img,
     if (verbose) std::cout << "  roi" << roi_index << " "
                            << char_crops.size() << " chars detected" << std::endl;
 
-    // 方向判别：模型可用时逐字符分类 + 断面内多数投票；否则回退几何规则
-    // （投票与顺序无关，先判定方向再决定阅读顺序）
+    // 方向先验：方向分类模型（取面积最大的字符片段单次分类）或几何规则；
+    // 后续若启用双向识别，再由 OCR 投票覆盖该结论
     int dir_flag = direction_cls_ ? classifyDirectionByModel(char_crops)
                                   : classifyDirectionByGeometry(char_crops);
-    sec.direction_flag = dir_flag;
+    const int dir_hint = dir_flag;
     if (verbose) std::cout << "  roi" << roi_index << " direction: " << dir_flag
                            << (dir_flag == 180 ? " (flip 180)" : "")
                            << (direction_cls_ ? " [model]" : " [geometry]")
                            << std::endl;
 
+    // ---- 逐块识别（与阅读顺序无关：先拿结果，再定方向，最后排序） ----
+    // 0° 方向 = 角度矫正后的字符图；180° 方向 = 其 180° 翻转（cv::flip -1）。
+    // ocr_flip_retry_conf_threshold>0 时两个方向都识别，供方向投票使用；
+    // =0 时只识别方向先验对应的那一版，行为与旧版本一致。
+    struct BlockOcr {
+        std::string text[2];           // [0]=0°方向, [1]=180°方向
+        float conf[2] = {-1.f, -1.f};  // -1=该方向未识别
+    };
+    const bool dual_ocr = config_.ocr_flip_retry_conf_threshold > 0.f;
+    std::vector<BlockOcr> blocks(char_crops.size());
+
+    auto ocrInto = [&](const cv::Mat& img, std::string& text, float& conf) {
+        cv::Mat bgr;
+        if (img.channels() == 1) cv::cvtColor(img, bgr, cv::COLOR_GRAY2BGR);
+        else bgr = img;
+        std::vector<cv::Mat> imgs = {bgr};
+        std::vector<OCRResult> results;
+        ocr_->process(imgs, results);
+        text.clear();
+        conf = 0.f;
+        if (!results.empty() && !results[0].boxes.empty()) {
+            text = results[0].boxes[0].text;
+            conf = results[0].boxes[0].confidence;
+        }
+    };
+
+    for (int i = 0; i < (int)char_crops.size(); i++) {
+        BlockOcr& b = blocks[i];
+        if (dual_ocr) {
+            ocrInto(char_crops[i].image, b.text[0], b.conf[0]);
+            cv::Mat flipped;
+            cv::flip(char_crops[i].image, flipped, -1);
+            ocrInto(flipped, b.text[1], b.conf[1]);
+        } else if (dir_hint == 180) {
+            cv::Mat flipped;
+            cv::flip(char_crops[i].image, flipped, -1);
+            ocrInto(flipped, b.text[1], b.conf[1]);
+        } else {
+            ocrInto(char_crops[i].image, b.text[0], b.conf[0]);
+        }
+    }
+
+    // ---- 整体方向判定：按各块的 OCR 置信度比较（无阈值参数） ----
+    // 每块：180° 方向识别置信度更高记 1 票 180°，0° 方向更高记 1 票 0°；
+    // 票数多者为本断面的最终方向，平票或无有效块时沿用方向先验。
+    // 逐块识别与排列顺序解耦：先定整体方向，再按该方向排列文本段（见下）。
+    int vote_180 = 0, vote_0 = 0, vote_total = 0;
+    if (dual_ocr) {
+        for (const auto& b : blocks) {
+            if (b.text[0].empty() && b.text[1].empty()) continue;  // 无有效结果不计票
+            vote_total++;
+            if (b.conf[1] > b.conf[0]) vote_180++;
+            else if (b.conf[0] > b.conf[1]) vote_0++;
+        }
+        if (vote_180 > vote_0) dir_flag = 180;
+        else if (vote_0 > vote_180) dir_flag = 0;
+    }
+
+    sec.direction_flag = dir_flag;
+    sec.dir_fixed = (dir_flag != dir_hint);
+    sec.vote_180 = vote_180;
+    sec.vote_0 = vote_0;
+    sec.vote_total = vote_total;
+    if (verbose && dual_ocr) {
+        std::cout << "  roi" << roi_index << " direction vote: 180=" << vote_180
+                  << " 0=" << vote_0 << " total=" << vote_total
+                  << " -> dir " << dir_flag
+                  << (sec.dir_fixed ? " (fixed)" : "") << std::endl;
+    }
+
+    // ---- 按最终方向确定阅读顺序 ----
     // 阅读顺序按"角度矫正后"的字符中心 y（center_y）确定：
     // 矫正后文字沿竖直方向排列，y 顺序与阅读顺序一致，且不受文字块整体倾斜影响；
     //   dir_flag == 0   -> 升序（从上到下）
     //   dir_flag == 180 -> 降序（断面上下颠倒，阅读顺序反向）
-    if (dir_flag == 180) {
-        std::sort(char_crops.begin(), char_crops.end(),
-            [](const CharCropInfo& a, const CharCropInfo& b) {
-                return a.center_y > b.center_y;
-            });
-    } else {
-        std::sort(char_crops.begin(), char_crops.end(),
-            [](const CharCropInfo& a, const CharCropInfo& b) {
-                return a.center_y < b.center_y;
-            });
-    }
+    std::vector<int> order(char_crops.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(),
+        [&](int a, int b) {
+            return dir_flag == 180
+                ? char_crops[a].center_y > char_crops[b].center_y
+                : char_crops[a].center_y < char_crops[b].center_y;
+        });
 
-    // 排序后构建方向矫正前对照图（与 char_crops 一一对应）
-    std::vector<cv::Mat> char_images_before;
-    for (auto& crop : char_crops) {
-        char_images_before.push_back(crop.image.clone());
-    }
-
-    // 180 度时逐字符翻转图像为正向（顺序已按降序处理，无需再反转序列）
-    for (int ci = 0; ci < (int)char_crops.size(); ci++) {
-        if (dir_flag == 180 && !char_crops[ci].image.empty()) {
-            cv::Mat flipped;
-            cv::flip(char_crops[ci].image, flipped, -1);
-            char_crops[ci].image = flipped.clone();
-        }
-    }
-
-    // 逐字符 OCR，按排序顺序拼接
+    // ---- 按阅读顺序组装结果：文本统一取最终方向那一版 ----
     std::string text;
     int text_offset = 0;
-    for (int ci = 0; ci < (int)char_crops.size(); ci++) {
+    for (int oi = 0; oi < (int)order.size(); oi++) {
+        const int i = order[oi];
+        const CharCropInfo& cc = char_crops[i];
+        const BlockOcr& b = blocks[i];
+        const int d = (dir_flag == 180) ? 1 : 0;   // 最终方向对应的识别结果
+
         OcrTfWgCharResult chr;
-        chr.bbox_on_rotated = char_crops[ci].bbox;
-        chr.image_before_flip = char_images_before[ci];
-        chr.image_after_flip = char_crops[ci].image;
+        chr.bbox_on_rotated = cc.bbox;
+        chr.image_before_flip = cc.image.clone();
+        if (dir_flag == 180) {
+            cv::flip(cc.image, chr.image_after_flip, -1);
+        } else {
+            chr.image_after_flip = cc.image.clone();
+        }
         chr.direction_flag = dir_flag;
-        chr.center_y = char_crops[ci].center_y;
-        chr.orig_center_y = char_crops[ci].orig_center_y;
+        chr.center_y = cc.center_y;
+        chr.orig_center_y = cc.orig_center_y;
 
-        cv::Mat bgr;
-        if (char_crops[ci].image.channels() == 1)
-            cv::cvtColor(char_crops[ci].image, bgr, cv::COLOR_GRAY2BGR);
-        else
-            bgr = char_crops[ci].image;
-
-        std::vector<cv::Mat> ocr_imgs = {bgr};
-        std::vector<OCRResult> ocr_results;
-        ocr_->process(ocr_imgs, ocr_results);
-
-        std::string t;
-        float ocr_conf = 0.f;
-        if (!ocr_results.empty() && !ocr_results[0].boxes.empty()) {
-            t = ocr_results[0].boxes[0].text;
-            ocr_conf = ocr_results[0].boxes[0].confidence;
-        }
-
-        // OCR 置信度低时翻转 180° 再识别一次，取置信度更高的结果
-        // （ocr_flip_retry_conf_threshold<=0 不启用；兜底方向判错导致的乱码/低置信）
-        if (config_.ocr_flip_retry_conf_threshold > 0.f &&
-            ocr_conf < config_.ocr_flip_retry_conf_threshold) {
-            cv::Mat flipped;
-            cv::flip(bgr, flipped, -1);
-            std::vector<cv::Mat> retry_imgs = {flipped};
-            std::vector<OCRResult> retry_results;
-            ocr_->process(retry_imgs, retry_results);
-
-            std::string t2;
-            float conf2 = 0.f;
-            if (!retry_results.empty() && !retry_results[0].boxes.empty()) {
-                t2 = retry_results[0].boxes[0].text;
-                conf2 = retry_results[0].boxes[0].confidence;
-            }
-            chr.flip_retried = true;
-            chr.retry_confidence = conf2;
-            if (verbose) {
-                std::cout << "    char[" << ci << "] flip retry: conf "
-                          << ocr_conf << " -> " << conf2
-                          << (conf2 > ocr_conf ? " (take flipped)" : " (keep original)")
-                          << std::endl;
-            }
-            if (conf2 > ocr_conf) {
-                t = t2;
-                chr.retry_won = true;
-            }
-        }
-
-        // ocr_confidence 始终记录原始朝向的置信度；翻转重试的置信度在 retry_confidence
-        chr.ocr_confidence = ocr_conf;
         chr.ocr_text = config_.char_correction
-                           ? correctPenmaTextAt(t, text_offset) : t;
+                           ? correctPenmaTextAt(b.text[d], text_offset)
+                           : b.text[d];
+        chr.ocr_confidence = b.conf[d];
+        // 反方向也识别过时记录其置信度；反向更高说明该块与断面方向不一致（排查用）
+        const int other = 1 - d;
+        if (b.conf[other] >= 0.f) {
+            chr.flip_retried = true;
+            chr.retry_confidence = b.conf[other];
+            chr.retry_won = b.conf[other] > b.conf[d];
+        }
+
         if (verbose) {
-            std::cout << "    char[" << ci << "] text=\"" << t << "\" conf="
-                      << chr.ocr_confidence;
-            if (chr.flip_retried && chr.retry_confidence >= 0.f) {
+            std::cout << "    char[" << oi << "] text=\"" << b.text[d] << "\" conf="
+                      << b.conf[d];
+            if (chr.flip_retried) {
                 std::cout << "/" << chr.retry_confidence
-                          << (chr.retry_won ? " F" : "");
+                          << (chr.retry_won ? " *" : "");
             }
             std::cout << " y=" << chr.center_y
                       << " orig_y=" << chr.orig_center_y
@@ -633,8 +656,8 @@ void OcrTfWgPipeline::processRegion(const cv::Mat& region_img,
         }
         sec.chars.push_back(std::move(chr));
 
-        text += t;
-        text_offset += (int)t.size();
+        text += b.text[d];
+        text_offset += (int)b.text[d].size();
     }
 
     sec.ocr_text = config_.char_correction
@@ -1015,18 +1038,27 @@ cv::Mat OcrTfWgPipeline::createAnnotatedImage(
         int row_h = th + label_h;
         int panel_h = title_h + 2 * row_h + gap;
 
-        // 标题行：右侧追加各断面方向判定结果、排序方向与判定依据
+        // 标题行：右侧追加各断面方向判定结果（投票纠正时标 fix）、排序方向、判定依据与票数
         const std::string title = "char segments (before / after direction flip)";
         std::string dir_info = "dir:";
         std::string order_info;
+        std::string vote_info;
         for (int si = 0; si < (int)sections.size(); si++) {
-            dir_info += cv::format(" s%d=%d", si + 1, sections[si].direction_flag);
+            dir_info += cv::format(" s%d=%d%s", si + 1, sections[si].direction_flag,
+                                   sections[si].dir_fixed ? "(fix)" : "");
             order_info += cv::format(" s%d=%s", si + 1,
                 sections[si].direction_flag == 180 ? "desc" : "asc");
+            if (sections[si].vote_total > 0) {
+                vote_info += cv::format(" s%d=%d/%d", si + 1,
+                    sections[si].direction_flag == 180 ? sections[si].vote_180
+                                                       : sections[si].vote_0,
+                    sections[si].vote_total);
+            }
         }
         dir_info += "  order:" + order_info;
         dir_info += "  basis: ";
         dir_info += direction_cls_ ? "model" : "geometry";
+        if (!vote_info.empty()) dir_info += "  vote:" + vote_info;
         int title_w = cv::getTextSize(title, cv::FONT_HERSHEY_SIMPLEX, 0.7, 2, nullptr).width;
         int dir_w = cv::getTextSize(dir_info, cv::FONT_HERSHEY_SIMPLEX, 0.7, 2, nullptr).width;
         panel_w = std::max(panel_w, 10 + title_w + 30 + dir_w + 10);
@@ -1069,7 +1101,7 @@ cv::Mat OcrTfWgPipeline::createAnnotatedImage(
             putThumb(ch.image_before_flip, x, col_w[k], row0_y);
             putThumb(ch.image_after_flip, x, col_w[k], row1_y);
             // 标注两行：
-            //   1) 断面号_序号 + OCR 文本 + 方向标志 + 置信度（原始/翻转重试，F=翻转胜出）
+            //   1) 断面号_序号 + OCR 文本 + 方向标志 + 置信度（最终方向/反方向，*=反向更高）
             //   2) 排序排查信息：矫正后 center_y（排序键）/ 矫正前 orig_center_y
             std::string conf_lab = cv::format("c%.2f", ch.ocr_confidence);
             if (ch.flip_retried && ch.retry_confidence >= 0.f) {
@@ -1078,7 +1110,7 @@ cv::Mat OcrTfWgPipeline::createAnnotatedImage(
             std::string lab = cv::format("s%d_t%d \"%s\" d%d %s%s",
                 refs[k].sec_index + 1, refs[k].char_index + 1,
                 ch.ocr_text.c_str(), ch.direction_flag, conf_lab.c_str(),
-                ch.retry_won ? " F" : "");
+                ch.retry_won ? " *" : "");
             cv::putText(panel, lab, cv::Point(x, row1_y + th + 14),
                         cv::FONT_HERSHEY_SIMPLEX, label_fs, cv::Scalar(0, 255, 0), 1);
             std::string y_lab = cv::format("y=%d orig_y=%d",

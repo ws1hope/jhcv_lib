@@ -285,8 +285,10 @@ struct OcrTfWgServerConfig {
     float dir_flip_conf_threshold = 0.0f;
     // OCR 纠错开关：每段结果第 3 位固定 'T'；第 11 位限定 A/W/X，识别为其他字符（如 K）改为 'X'
     bool char_correction = false;
-    // OCR 置信度低时翻转重试：单个字符 OCR 置信度低于该值时翻转 180° 再识别一次，
-    // 取置信度更高的结果；0=不启用(默认)
+    // 方向 OCR 投票开关：该值 >0 时，每个字符片段同时按 0°/180° 两个方向各识别一次，
+    // 用两次识别的置信度投票纠正方向分类模型的结论（再按最终方向排序拼接）；
+    // 具体数值不参与计算，只作开关。
+    // 0=不启用(默认)：只按方向模型/几何规则的方向识别一次，行为与旧版本一致
     float ocr_flip_retry_conf_threshold = 0.0f;
     // 字符重复定位去重开关：同一字符区域被定位为两个几乎重合的框时，保留置信度高的那个
     bool char_dedup = true;

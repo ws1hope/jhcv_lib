@@ -15,7 +15,7 @@ namespace Pipeline {
 
 namespace {
 
-// 无炉号路径兜底：两轮 >=26 前缀判向均未命中时，OCR 置信度低于此阈值则
+// 无炉号路径兜底：两轮 26~29 前缀判向均未命中时，OCR 置信度低于此阈值则
 // 怀疑字符方向颠倒，翻转 180° 再识别
 constexpr float kLowConfFlipThr = 0.96f;
 
@@ -76,13 +76,16 @@ int matchCount(const std::string& a, const std::string& b)
     return c;
 }
 
-// 片段文本前两位是否均为数字且构成 >=26 的数（26/27/…/99）。
+// 片段文本前两位是否构成 26~29 前缀：第一位必须是 '2'，第二位必须是 '6'~'9'。
 // 无炉号路径坯料级判向用：喷号炉号以 26 起始，正向字符才易 OCR 出该前缀。
-bool startsWithGe26(const std::string& t)
+// 收紧判据可避开 180° 歧义：倒置的 "26xxxx" 常被 OCR 读成 "62xxxx"，
+// 旧的 >=26 判据对两个方向都命中，导致只能判 0°。
+bool hasHeatPrefix(const std::string& t)
 {
     if (t.size() < 2) return false;
-    if (t[0] < '0' || t[0] > '9' || t[1] < '0' || t[1] > '9') return false;
-    return (t[0] - '0') * 10 + (t[1] - '0') >= 26;
+    if (t[0] != '2') return false;
+    if (t[1] < '6' || t[1] > '9') return false;
+    return true;
 }
 
 struct HeatMatch { HeatTarget target; int score; int max; };
@@ -392,11 +395,11 @@ const int pad_x = 30, pad_y = 5;
             // 炉号路径：原向 OCR+匹配 head/tail；不达阈值则翻转再 OCR+匹配；
             //   命中阈值(HEAD>=4, TAIL=tail.size()) -> 用炉号部位覆盖文本。
             //   两方向均不达标 -> 取匹配数较高者(并列选原向)，不覆盖。
-            // 无炉号路径：坯料级两轮判向（>=26 前缀），两轮均未命中时逐片段走
+            // 无炉号路径：坯料级两轮判向（26~29 前缀），两轮均未命中时逐片段走
             //   低置信度翻转兜底。
 
             // 无炉号路径：坯料级两轮判向。
-            // 第一轮：全部片段原向 OCR，任一片段文本前两位构成 >=26 的数 -> 全坯 0°；
+            // 第一轮：全部片段原向 OCR，任一片段文本前两位构成 26~29 -> 全坯 0°；
             // 第二轮：全部片段翻转 180° 再 OCR，任一命中 -> 全坯 180°；
             // 两轮均未命中 -> billet_dir=-1，逐片段退回低置信度翻转兜底。
             struct OcrPass {
@@ -405,7 +408,7 @@ const int pad_x = 30, pad_y = 5;
                 cv::Mat img;   // 该轮实际送 OCR 的图（第二轮为翻转后图像）
             };
             int billet_dir = -1;
-            int hit_seg = -1;   // 命中 >=26 前缀的片段下标（供日志）
+            int hit_seg = -1;   // 命中 26~29 前缀的片段下标（供日志）
             std::vector<OcrPass> pass0, pass1;
             if (!use_heat) {
                 for (const auto& c : char_crops) {
@@ -415,7 +418,7 @@ const int pad_x = 30, pad_y = 5;
                     pass0.push_back(std::move(p));
                 }
                 for (int i = 0; i < (int)pass0.size(); i++) {
-                    if (startsWithGe26(pass0[i].text)) { billet_dir = 0; hit_seg = i; break; }
+                    if (hasHeatPrefix(pass0[i].text)) { billet_dir = 0; hit_seg = i; break; }
                 }
                 if (billet_dir < 0) {
                     for (const auto& c : char_crops) {
@@ -425,19 +428,19 @@ const int pad_x = 30, pad_y = 5;
                         pass1.push_back(std::move(p));
                     }
                     for (int i = 0; i < (int)pass1.size(); i++) {
-                        if (startsWithGe26(pass1[i].text)) { billet_dir = 180; hit_seg = i; break; }
+                        if (hasHeatPrefix(pass1[i].text)) { billet_dir = 180; hit_seg = i; break; }
                     }
                 }
                 if (verbose) {
                     std::cout << "[DEBUG]   billet[" << bi << "] no-heat dir: ";
                     if (billet_dir == 0) {
                         std::cout << "0 (pass1 seg#" << hit_seg
-                             << " \"" << pass0[hit_seg].text << "\" starts >=26)";
+                             << " \"" << pass0[hit_seg].text << "\" starts 26~29)";
                     } else if (billet_dir == 180) {
                         std::cout << "180 (pass2 seg#" << hit_seg
-                             << " \"" << pass1[hit_seg].text << "\" starts >=26)";
+                             << " \"" << pass1[hit_seg].text << "\" starts 26~29)";
                     } else {
-                        std::cout << "no >=26 prefix in both passes, per-char low-conf fallback";
+                        std::cout << "no 26~29 prefix in both passes, per-char low-conf fallback";
                     }
                     std::cout << std::endl;
                 }
@@ -494,7 +497,7 @@ const int pad_x = 30, pad_y = 5;
                     }
                 } else {
                     // 无炉号：按坯料级两轮判向结果取对应轮次 OCR 结果；
-                    // 两轮均未命中 >=26 前缀时退回逐片段低置信度翻转兜底
+                    // 两轮均未命中 26~29 前缀时退回逐片段低置信度翻转兜底
                     if (billet_dir == 0 || billet_dir == 180) {
                         const OcrPass& p = (billet_dir == 180) ? pass1[ci] : pass0[ci];
                         char_dir = billet_dir;

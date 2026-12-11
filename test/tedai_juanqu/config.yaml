@@ -56,3 +56,14 @@ cameras:
     det_model: models/tedai_juanqu/det.onnx
     # 2026-12：cam5 取消 cam3 跨相机去重后，进入判定回归 cross（与其他区域一致）；
     # 如某工位卷为吊装放置（无跨边过程），可单独配 entry_mode: appear
+
+# Motion is independent of enter/leave events. Distances are image pixels.
+motion:
+  draw: true
+  jitter_px: 8
+  move_px: 16
+  confirm_samples: 3
+  stop_ms: 1000
+  timeout_ms: 5000
+  match_radius_px: 150
+  max_missed: 2

@@ -628,6 +628,18 @@ JHDeepCore::TedaiJuanquServerConfig FileHelper::loadTedaiJuanquConfig(const std:
         cfg.events.max_missed = ev["max_missed"].as<int>(cfg.events.max_missed);
     }
 
+    if (node["motion"]) {
+        const auto &m = node["motion"];
+        cfg.motion.draw = m["draw"].as<bool>(cfg.motion.draw);
+        cfg.motion.jitter_px = m["jitter_px"].as<int>(cfg.motion.jitter_px);
+        cfg.motion.move_px = m["move_px"].as<int>(cfg.motion.move_px);
+        cfg.motion.confirm_samples = m["confirm_samples"].as<int>(cfg.motion.confirm_samples);
+        cfg.motion.stop_ms = m["stop_ms"].as<int>(cfg.motion.stop_ms);
+        cfg.motion.timeout_ms = m["timeout_ms"].as<int>(cfg.motion.timeout_ms);
+        cfg.motion.match_radius_px = m["match_radius_px"].as<int>(cfg.motion.match_radius_px);
+        cfg.motion.max_missed = m["max_missed"].as<int>(cfg.motion.max_missed);
+    }
+
     return cfg;
 }
 

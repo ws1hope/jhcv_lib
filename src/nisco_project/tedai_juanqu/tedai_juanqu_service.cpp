@@ -101,6 +101,7 @@ void appendCameraResult(ojson &all_results, const Pipeline::ReelCameraOutput &ca
             root4["width"] = (*roi.rects)[n].width;
             root4["height"] = (*roi.rects)[n].height;
             root4["location"] = (*roi.rects)[n].location;
+            root4["motion"] = (*roi.rects)[n].motion;
             boxes.push_back(root4);
         }
         root3["panjuan_location_information"] = boxes;
@@ -247,6 +248,7 @@ class TedaiJuanquServicePrivate {
             ojson item;
             item["event_id"] = ev.event_id;
             item["type"] = ev.type;
+            item["motion"] = ev.motion;
             item["camera_id"] = ev.camera_id;
             item["roi_id"] = ev.roi_id;
             item["liuzhi_id"] = ev.liuzhi_id;

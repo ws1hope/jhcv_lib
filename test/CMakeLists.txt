@@ -58,6 +58,7 @@ add_executable(fujian ${CMAKE_CURRENT_SOURCE_DIR}/fujian/main.cpp)
 
 # ========== Tedai Juanqu 多相机盘卷定位服务 ==========
 add_executable(tedai_juanqu ${CMAKE_CURRENT_SOURCE_DIR}/tedai_juanqu/main.cpp)
+add_executable(motion_test ${CMAKE_CURRENT_SOURCE_DIR}/tedai_juanqu/motion_test.cpp)
 add_executable(enter_event_test ${CMAKE_CURRENT_SOURCE_DIR}/tedai_juanqu/enter_event_test.cpp)
 
 # ========== 单应矩阵测试 ==========
@@ -105,6 +106,7 @@ set(TEST_TARGETS
     fujian
     tedai_juanqu
     enter_event_test
+    motion_test
     homography_test
     jiuyang
     jiuyang_bend_test
@@ -225,6 +227,7 @@ if(MSVC)
     set_source_files_properties(
         ${CMAKE_CURRENT_SOURCE_DIR}/tedai_juanqu/main.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/tedai_juanqu/enter_event_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tedai_juanqu/motion_test.cpp
         PROPERTIES COMPILE_FLAGS "/utf-8"
     )
 endif()

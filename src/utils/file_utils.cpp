@@ -339,6 +339,7 @@ JHDeepCore::OcrTfWgServerConfig FileHelper::loadOcrTfWgConfig(const std::string&
         cfg.ocr_label = node["models"]["ocr_label"].as<std::string>("");
         cfg.tuofang_model = node["models"]["tuofang_model"].as<std::string>("");
         cfg.tuofang_label = node["models"]["tuofang_label"].as<std::string>("");
+        cfg.wangang_model = node["models"]["wangang_model"].as<std::string>("");
         cfg.tuofang_target_class_id = node["models"]["tuofang_target_class_id"].as<int>(1);
         cfg.tuofang_angle_tolerance_deg =
             node["models"]["tuofang_angle_tolerance_deg"].as<float>(8.0f);

@@ -256,8 +256,7 @@ struct OcrTfWgStationRoi {
 
 // ocr_tf_wg 配置：喷号 OCR（ROI/整图直进 -> 字符实例分割+角度矫正 -> 方向分类 -> OCR，
 // 无断面检测模型）+ 脱方检测（语义分割 -> 四边直线拟合 -> 四角内角直角判定
-// + 对角线差判定，配置 tuofang_model 后生效）；弯钢模型未上线，服务层对应任务恒返回 NA，
-// config 仅预留其 ROI 配置项
+// + 对角线差判定）和弯钢检测（语义分割 + 端部滑窗判定）
 struct OcrTfWgServerConfig {
     std::string service_name = "ocr_tf_wg";
     std::string host = "0.0.0.0";
@@ -267,7 +266,7 @@ struct OcrTfWgServerConfig {
     std::string ocr_section_crop_dir;     // penma OCR 断面(ROI)裁剪图保存目录（为空则不保存；
                                           // 兼容旧键 section_crop_dir）
     std::string tuofang_section_crop_dir; // 脱方 ROI 裁剪图保存目录（为空则不保存）
-    std::string wangang_section_crop_dir; // 弯钢断面裁剪图保存目录（为空则不保存；弯钢未上线，预留）
+    std::string wangang_section_crop_dir; // 弯钢 ROI 裁剪图保存目录（为空则不保存）
     std::string char_crop_dir;            // 方向矫正后字符裁剪图保存目录（为空则不保存，仅 penma OCR）
     std::string char_seg_model;       // 字符实例分割模型
     std::string direction_cls_model;  // 字符方向分类模型（class_id 0=正向,1=翻转180°）
@@ -275,6 +274,7 @@ struct OcrTfWgServerConfig {
     std::string ocr_label;            // OCR 字典
     std::string tuofang_model;        // 脱方分割模型（为空则脱方任务恒返回 NA，行为同未上线）
     std::string tuofang_label;        // 脱方分割字典（可选）
+    std::string wangang_model;        // 弯钢二类分割模型（空值返回 NA）
     int tuofang_target_class_id = 1;  // 脱方目标类别 id（分割 mask 中参与直角检测的类别）
     // 脱方直角容差（°）：断面内角偏离 90° 超过该值判为脱方告警
     float tuofang_angle_tolerance_deg = 8.0f;

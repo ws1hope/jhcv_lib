@@ -10,6 +10,9 @@
 #include "infer_utils.h"
 
 namespace JHDeepCore {
+namespace inference {
+class OnnxInference;
+}
 namespace Pipeline {
 
 // 断面内单个矫正后字符片段 + OCR 结果
@@ -73,8 +76,9 @@ struct OcrTfWgRoiDraw {
     cv::Rect bounds;                // 外接矩形（clamp 后实际裁剪范围）
 };
 
-// 单图弯钢预处理结果（检测算法未接入，当前为：按工位旋转 + ROI 裁剪，均在旋转后图上）
+// 单图弯钢检测结果，图像和 ROI 均采用旋转后的坐标
 struct OcrTfWgWangangResult {
+    const char* state_flag = "NA";
     cv::Mat rotated_image;              // 旋转后的整图（east 左转90°/west 右转90°，其余不旋转）
     std::vector<OcrTfWgRoiDraw> rois;   // 旋转后图上的检测区域
     std::vector<cv::Mat> section_crops; // 各 ROI 裁剪图（多边形外像素置黑）
@@ -91,6 +95,7 @@ struct OcrTfWgWangangResult {
 class OcrTfWgPipeline {
 public:
     explicit OcrTfWgPipeline(const OcrTfWgServerConfig& config);
+    ~OcrTfWgPipeline();
 
     // station_id：east_detect / west_detect，用于选择 config 中该工位 penma 任务的 ROI；
     // 工位不存在或未配置 ROI 时整图处理
@@ -107,11 +112,11 @@ public:
     OcrTfWgTuofangResult processTuofang(const std::string& station_id,
                                         const cv::Mat& image, bool verbose = false);
 
-    // 弯钢预处理（检测算法未接入）：
+    // 弯钢检测：
     // ① 按工位旋转弯钢相机图：east_detect 左转 90°（逆时针）、west_detect 右转 90°
     //    （顺时针），其余工位不旋转；
     // ② 按旋转后图像坐标配置的 wangang ROI 逐区域裁剪（支持多边形，多边形外像素置黑）；
-    // 未配置 ROI 时保留旋转后整图
+    // ③ 语义分割后检测坯身全段及头尾局部偏移。未配置 ROI 时检测旋转后整图。
     OcrTfWgWangangResult processWangang(const std::string& station_id,
                                         const cv::Mat& image, bool verbose = false);
 
@@ -166,6 +171,7 @@ private:
     std::unique_ptr<Classifier> direction_cls_;      // 字符方向分类（可选）
     std::unique_ptr<OCRRecognizer> ocr_;
     std::unique_ptr<SectionAngleChecker> tuofang_;   // 脱方检测：语义分割+直角判定（可选）
+    std::unique_ptr<inference::OnnxInference> wangang_;
     OcrTfWgServerConfig config_;
 };
 

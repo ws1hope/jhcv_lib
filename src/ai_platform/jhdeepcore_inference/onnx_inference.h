@@ -25,6 +25,7 @@ class OnnxInference : public BaseInference {
 
     SegmentationResult InferSingleSegmentation(const cv::Mat &image);
     std::vector<SegmentationResult> InferBatchSegmentation(const std::vector<cv::Mat> &images);
+    cv::Mat InferBinarySegmentationMask(const cv::Mat &image);
 
     DetectionResult InferSingleDetection(const cv::Mat &image);
     std::vector<DetectionResult> InferBatchDetection(const std::vector<cv::Mat> &images);
@@ -56,6 +57,7 @@ class OnnxInference : public BaseInference {
     std::vector<const char *> input_names_cstr_;
 
     void PreprocessForOnnx(const cv::Mat &image);
+    std::vector<float> RunSegmentation(const cv::Mat &image, std::vector<int64_t> &shape);
     std::vector<float> RunInference(const std::vector<float> &input_data);
 };
 

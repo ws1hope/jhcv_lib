@@ -1,4 +1,6 @@
 #include "ocr_tf_wg_pipeline.h"
+#include "jhdeepcore_inference/onnx_inference.h"
+#include "wangang_detector.h"
 
 #include <algorithm>
 #include <cmath>
@@ -202,8 +204,16 @@ OcrTfWgPipeline::OcrTfWgPipeline(const OcrTfWgServerConfig& config)
                      "tuofang returns NA" << std::endl;
     }
 
+    if (!config_.wangang_model.empty()) {
+        auto model = std::make_unique<inference::OnnxInference>(
+            config_.wangang_model, dev_id >= 0 ? "cuda" : "cpu");
+        if (model->LoadModel()) wangang_ = std::move(model);
+    }
+
     warmup();
 }
+
+OcrTfWgPipeline::~OcrTfWgPipeline() = default;
 
 void OcrTfWgPipeline::warmup()
 {
@@ -417,6 +427,8 @@ OcrTfWgWangangResult OcrTfWgPipeline::processWangang(const std::string& station_
                                                      const cv::Mat& image, bool verbose)
 {
     OcrTfWgWangangResult result;
+    const bool configured = !config_.wangang_model.empty();
+    if (configured) result.state_flag = "NG";
     if (image.empty()) return result;
 
     // ① 按工位旋转弯钢相机图：east 左转 90°（逆时针）、west 右转 90°（顺时针），
@@ -470,9 +482,44 @@ OcrTfWgWangangResult OcrTfWgPipeline::processWangang(const std::string& station_
         }
     }
 
-    // 结果展示图：旋转后整图 + ROI 标注（检测算法接入后在此图上叠加检测结果）
     result.annotated_image = work.clone();
     drawRoiRegions(result.annotated_image, result.rois);
+    if (!configured) return result;
+
+    bool has_alert = false;
+    bool failed = result.section_crops.empty() ||
+        (rois && !rois->empty() && result.section_crops.size() != rois->size());
+    for (size_t i = 0; i < result.section_crops.size(); ++i) {
+        const cv::Mat& crop = result.section_crops[i];
+        const cv::Rect bounds = result.rois.empty() ? cv::Rect(cv::Point(), crop.size())
+                                                    : result.rois[i].bounds;
+        WangangDetection detection;
+        if (!wangang_) {
+            detection.reason = "Model unavailable";
+        } else {
+            try {
+                const cv::Mat mask = wangang_->InferBinarySegmentationMask(crop);
+                detection = detectWangang(mask);
+            } catch (const std::exception& error) {
+                detection.reason = "Inference failed";
+                std::cerr << "[WARN] wangang ROI " << i + 1 << ": " << error.what() << '\n';
+            }
+        }
+        drawWangangDetection(result.annotated_image, bounds, detection);
+        has_alert = has_alert || detection.bent;
+        failed = failed || !detection.valid;
+        if (verbose) {
+            const auto hits = [](const std::vector<WangangWindow>& windows) {
+                return std::count_if(windows.begin(), windows.end(), [](const WangangWindow& window) {
+                    return window.direction != 0;
+                });
+            };
+            std::cout << "[DEBUG] wangang ROI " << i + 1 << ": " << detection.reason
+                      << ", body " << hits(detection.body_windows) << '/' << detection.body_windows.size()
+                      << ", tip " << hits(detection.tip_windows) << '/' << detection.tip_windows.size() << '\n';
+        }
+    }
+    result.state_flag = has_alert ? "YES" : failed ? "NG" : "NO";
     return result;
 }
 

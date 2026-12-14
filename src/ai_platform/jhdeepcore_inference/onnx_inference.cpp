@@ -166,6 +166,42 @@ std::vector<ClassificationResult> OnnxInference::InferBatch(const std::vector<cv
 }
 
 SegmentationResult OnnxInference::InferSingleSegmentation(const cv::Mat &image) {
+    std::vector<int64_t> shape;
+    auto scores = RunSegmentation(image, shape);
+    return ProcessSegmentationOutput(scores, shape);
+}
+
+cv::Mat OnnxInference::InferBinarySegmentationMask(const cv::Mat &image) {
+#ifdef ONNXRUNTIME_FOUND
+    if (model_loaded_ && (input_shape_.size() != 4 || input_shape_[0] != 1 || input_shape_[1] != 3)) {
+        throw std::runtime_error("Binary segmentation requires a [1, 3, H, W] input");
+    }
+#endif
+    std::vector<int64_t> shape;
+    auto scores = RunSegmentation(image, shape);
+    if (shape.size() != 4 || shape[0] != 1 || shape[1] != 2 ||
+        shape[2] <= 0 || shape[3] <= 0) {
+        throw std::runtime_error("Binary segmentation requires a [1, 2, H, W] output");
+    }
+    const auto height = static_cast<int>(shape[2]);
+    const auto width = static_cast<int>(shape[3]);
+    cv::Mat background(height, width, CV_32F, scores.data());
+    cv::Mat foreground(height, width, CV_32F, scores.data() + background.total());
+    if (!cv::checkRange(background) || !cv::checkRange(foreground)) {
+        throw std::runtime_error("Binary segmentation returned non-finite scores");
+    }
+    cv::Mat difference = foreground - background;
+    if (difference.size() != image.size()) {
+        cv::Mat resized;
+        cv::resize(difference, resized, image.size(), 0, 0, cv::INTER_LINEAR);
+        difference = std::move(resized);
+    }
+    cv::Mat mask;
+    cv::compare(difference, 0.0, mask, cv::CMP_GT);
+    return mask;
+}
+
+std::vector<float> OnnxInference::RunSegmentation(const cv::Mat &image, std::vector<int64_t> &shape) {
     if (!model_loaded_) {
         throw std::runtime_error("Model not loaded, call LoadModel() first");
     }
@@ -189,16 +225,18 @@ SegmentationResult OnnxInference::InferSingleSegmentation(const cv::Mat &image) 
         throw std::runtime_error("Inference output is empty");
     }
 
-    float *float_array = output_tensors.front().GetTensorMutableData<float>();
     auto tensor_info = output_tensors.front().GetTensorTypeAndShapeInfo();
+    if (tensor_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        throw std::runtime_error("Segmentation requires float output scores");
+    }
+    const float *float_array = output_tensors.front().GetTensorData<float>();
     size_t output_size = tensor_info.GetElementCount();
-    std::vector<int64_t> output_shape = tensor_info.GetShape();
-    std::vector<float> output(float_array, float_array + output_size);
+    shape = tensor_info.GetShape();
+    return std::vector<float>(float_array, float_array + output_size);
 #else
     throw std::runtime_error("ONNX Runtime not found");
 #endif
 
-    return ProcessSegmentationOutput(output, output_shape);
 }
 
 std::vector<SegmentationResult> OnnxInference::InferBatchSegmentation(const std::vector<cv::Mat> &images) {

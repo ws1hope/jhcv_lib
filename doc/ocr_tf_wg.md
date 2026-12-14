@@ -1,9 +1,7 @@
 # 九阳喷号 OCR / 脱方 / 弯钢识别服务（`ocr_tf_wg`）接口说明
 
 > 适用服务：`ocr_tf_wg`（`POST /ocr_tf_wg`）
-> 当前版本：仅喷号 OCR 识别可用；**脱方检测、弯钢检测模型尚未就绪**，对应任务
-> 恒返回 `state_flag = "NA"`。两个检测任务**没有 `result` 字段**，检出与否直接由
-> `state_flag` 表达（上线后：`YES` 检出 / `NO` 正常 / `NG` 无法判定）。
+> 脱方和弯钢检测在各自配置模型后启用。两项检测通过 `state_flag` 返回结果。
 
 ## 1. 服务概述
 
@@ -15,8 +13,8 @@
 | 顺序 | 相机 | 任务 | `state_flag` 取值 | 当前状态 |
 |---|---|---|---|---|
 | 第 1 张 | 喷号相机 | 喷号 OCR（目标检测 → 字符实例分割+角度矫正 → 方向分类 → OCR） | `OK` / `NG` | ✅ 可用 |
-| 第 2 张 | 脱方相机 | 脱方检测 | `YES` / `NO` / `NG` / `NA` | ⏳ 未就绪（恒返回 NA） |
-| 第 3 张 | 弯钢相机 | 弯钢检测 | `YES` / `NO` / `NG` / `NA` | ⏳ 未就绪（恒返回 NA） |
+| 第 2 张 | 脱方相机 | 脱方检测 | `YES` / `NO` / `NG` / `NA` | 配置 `tuofang_model` 后启用 |
+| 第 3 张 | 弯钢相机 | 弯钢检测 | `YES` / `NO` / `NG` / `NA` | 配置 `wangang_model` 后启用 |
 
 ## 2. HTTP 接口定义
 
@@ -51,7 +49,7 @@
 
 - 路径分隔符 `&` 为英文字符，路径本身中的盘符、目录分隔符（`/` 或 `\`）均可。
 - 3 张图按固定顺序对应 3 个任务，**不允许调换顺序**；服务按位置取图，不做内容判别。
-- `picture_path` 不足 3 段时：已有位置的图正常处理，缺失位置的任务返回 `NG`（脱方/弯钢在功能上线前仍为 `NA`）。
+- 缺失的相机图保留其位置，例如 `&&wangang.jpg` 只传弯钢相机图。已启用的任务缺图返回 `NG`。
 - 图像路径不存在或读取失败：该任务返回 `NG`，其 `picture_path` 字段回填请求中的原始路径，其余任务不受影响。
 
 ## 4. 返回格式
@@ -106,7 +104,7 @@
 |---|---|---|
 | `state_flag` | string | `YES` / `NO` / `NG` / `NA`，语义见 4.3 |
 | `source_path` | string | 本次任务实际使用的输入图像路径（请求中的原路径） |
-| `picture_path` | string | 标注结果图保存路径（检出区域绘制在图上）；`NG` / `NA` 时为 `""` 或回填请求原路径 |
+| `picture_path` | string | 标注结果图保存路径。未生成标注图时为空字符串或回填请求原路径。 |
 
 ### 4.3 `state_flag` 状态语义（按任务）
 
@@ -121,10 +119,10 @@
 
 | 取值 | 含义 | 触发条件 |
 |---|---|---|
-| `YES` | 检出异常 | 脱方：检出脱方坯；弯钢：检出弯曲坯（功能上线后） |
-| `NO` | 未检出 | 铸坯正常（功能上线后） |
-| `NG` | 无法判定 | 图像路径为空 / 读取失败（功能上线后） |
-| `NA` | 功能未就绪 | 模型尚未上线，当前**恒为 NA**，不作为异常告警依据 |
+| `YES` | 检出异常 | 脱方或弯钢判据命中 |
+| `NO` | 未检出 | 检测完成，未达到异常判据 |
+| `NG` | 无法判定 | 缺图、读图失败，或弯钢模型、ROI、钢坯轮廓无法用于判定 |
+| `NA` | 功能未启用 | 对应模型未配置 |
 
 ### 4.4 `ocr.result` 文本格式
 
@@ -155,6 +153,7 @@ models:
   direction_cls_model: "models/ocr_tf_wg/direction_cls.onnx"  # 方向分类（0=正向, 1=翻转180°）
   ocr_model: "models/ocr_tf_wg/ocr.onnx"              # OCR 识别
   ocr_label: "models/ocr_tf_wg/ocr.yaml"              # OCR 字典
+  wangang_model: "models/ocr_tf_wg/wangang.onnx"     # 二类语义分割，类别 1 为钢坯
   char_correction: false   # 喷号纠错（第3位固定T、第11位限定AWX），默认关
   char_dedup: true         # 字符重复定位去重（IoU>0.6 保留高置信度框）
   prefix_correction: true  # 多断面前10位逐位多数投票纠错
@@ -189,9 +188,13 @@ rois:
 ### 6.1 ROI 配置要点
 
 - 层级为 **工位（east_detect / west_detect）→ 任务（penma / tuofang / wangang）→ roiN**。
-- `roiN` 为两点正矩形 `[[x1,y1],[x2,y2]]`，x/y 大小关系不敏感（自动取 min/max）。
-- 配置多个 `roiN` 时逐区域独立检测，结果按原图坐标合并。
-- `tuofang` / `wangang` 的 ROI 配置项**现在即可预置**，功能上线后直接生效，无需再改接口。
+- `roiN` 支持两点矩形和三点以上的多边形。多边形外的输入像素置黑。
+- 弯钢 ROI 使用旋转后的坐标。东区逆时针旋转 90°，西区顺时针旋转 90°，其他工位保持输入方向。
+- 弯钢配置多个 ROI 时逐区检测。任一区检出即返回 `YES`，所有区均成功且未检出时返回 `NO`，其余检测失败返回 `NG`。
+
+### 6.2 弯钢判定
+
+分割分数线性插值到 ROI 后取钢坯掩码。保留最大的连通区域，略去头尾各 2%，用中间一半拟合左右长边基准。全段使用 100 像素滑窗，步长 20 像素，检查两边是否持续向同一侧偏移并朝端部增大。端部另用钢坯长度 5% 的短窗，与向内相隔 12% 的窗口对比。至少三个连续短窗两边同向越线才触发局部判据。持续的相反方向偏移按反弯排除。结果图绘制实际边界、基准线和命中位置。
 
 ## 7. 本地测试模式
 
@@ -200,7 +203,7 @@ rois:
 ocr_tf_wg.exe -c config.yaml
 
 # 本地测试（单图或目录，不走 HTTP）
-ocr_tf_wg.exe --test -c config.yaml -i image.jpg -s east_detect -o out_dir
+ocr_tf_wg.exe --test -c config.yaml -i image.jpg -s east_detect -o out_dir -t wangang
 ```
 
 - `-s` 工位号用于选择 ROI 与结果目录；`-o` 结果输出目录（默认 `ocr_tf_wg_result`）。
@@ -210,7 +213,7 @@ ocr_tf_wg.exe --test -c config.yaml -i image.jpg -s east_detect -o out_dir
 
 1. **`state_flag` 判断**：调用方应以各任务节点内的 `state_flag` 为准；顶层无统一成败标志。
 2. **`ocr` 取值**：`result` 仅在 `state_flag = "OK"` 时有意义；`NG` 时 `result` 为空字符串。
-3. **`tuofang` / `wangang` 取值**：检出与否直接读 `state_flag`（`YES` 异常 / `NO` 正常）；这两个节点**没有 `result` 字段**。`NA` 表示功能未上线（现阶段恒为 NA），不应视为异常告警。
+3. **`tuofang` / `wangang` 取值**：通过 `state_flag` 读取判定。`YES` 表示检出，`NO` 表示未检出，`NA` 表示未配置对应模型。
 4. **结果图路径**：`picture_path` 为服务端本地路径，软件方如需展示请通过共享目录或自行约定取图方式。
 5. **同一请求串行处理**：服务内部加互斥锁，并发请求将排队依次处理，`time_cost` 为实际处理耗时。
 6. **日志**：每次请求与识别中间结果按日写入 `log_dir`（如 `20261126@OcrTfWg.txt`），排查误识别时结合结果图与日志定位。

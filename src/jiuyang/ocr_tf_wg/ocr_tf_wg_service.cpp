@@ -18,7 +18,7 @@ using json = nlohmann::json;
 namespace JHDeepCore {
 
 // picture_path 按英文字符 '&' 拆分为多段（顺序：喷号、脱方、弯钢相机图），
-// 去除两端空白，空 token 丢弃。请求 JSON 解析失败时返回空 vector。
+// 去除两端空白，保留中间的空位置，避免相机图在缺图时串位。
 static std::vector<std::string> splitPicturePaths(const std::string& picture_path)
 {
     std::vector<std::string> out;
@@ -26,7 +26,10 @@ static std::vector<std::string> splitPicturePaths(const std::string& picture_pat
     std::string token;
     while (std::getline(iss, token, '&')) {
         size_t b = token.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos) continue;
+        if (b == std::string::npos) {
+            out.emplace_back();
+            continue;
+        }
         size_t e = token.find_last_not_of(" \t\r\n");
         out.push_back(token.substr(b, e - b + 1));
     }
@@ -102,9 +105,6 @@ public:
         json root;
         root["station_id"] = station_id;
         root["ocr"] = buildOcrResult(penma_path, station_id, false, fout, "");
-        // 脱方：配置 tuofang_model 后返回 YES/NO/NG 真实结果，否则 NA 占位；
-        // 弯钢：按工位旋转 + ROI 裁剪预处理（检测未接入，恒返回 NA，结果图为
-        // 旋转后 ROI 标注图），均无 result 字段
         root["tuofang"] = buildTuofangResult(tuofang_path, station_id, false, fout, "");
         root["wangang"] = buildWangangResult(wangang_path, station_id, false, fout, "");
 
@@ -151,7 +151,6 @@ public:
             root["tuofang"] = buildTuofangResult(image_path, station_id, true,
                                                  fout, local_out_dir);
         } else if (wangang_task) {
-            // 弯钢任务：输入图作为弯钢相机图处理（按工位旋转 + ROI 裁剪，检测未接入）
             root["wangang"] = buildWangangResult(image_path, station_id, true,
                                                  fout, local_out_dir);
         } else {
@@ -169,27 +168,19 @@ public:
 
         // 本地测试当前任务节点异常时返回 1，便于批量测试汇总：
         //   ocr     - state_flag != OK（读图失败或 OCR 无结果）
-        //   tuofang - YES/NO 均为推理成功；NG（读图失败/无分割结果）或 NA（未配置模型）
-        //   wangang - 结果图生成成功（旋转 + ROI 标注）返回 0，读图失败返回 1
-        if (tuofang_task) {
-            const std::string flag = root["tuofang"].value("state_flag", "NG");
+        //   tuofang / wangang - YES/NO 均为推理成功
+        if (tuofang_task || wangang_task) {
+            const std::string flag = root[task].value("state_flag", "NG");
             return (flag == "YES" || flag == "NO") ? 0 : 1;
-        }
-        if (wangang_task) {
-            const std::string pic = root["wangang"].value("picture_path", "");
-            return (pic.empty() || pic == image_path) ? 1 : 0;
         }
         return root["ocr"].value("state_flag", "NG") == "OK" ? 0 : 1;
     }
 
 private:
-    // 任务占位结果（弯钢模型未上线；脱方未配置 tuofang_model 时亦复用）：
+    // 任务未执行或未配置模型时的占位结果：
     //   state_flag   - 恒 "NA"，不作为异常告警依据
     //   source_path  - 该位置请求的图片路径（缺失时为 ""）
     //   picture_path - 恒 ""（无结果图）
-    // 注意：无 result 字段；弯钢上线后结果图按
-    // result_dir\wangang\<工位>\<日期>\<时间戳>_<毫秒>_wangang.jpg 保存（同 penma/tuofang 规则），
-    // ROI 裁剪图用 config 的 wangang_section_crop_dir 保存
     json buildNaResult(const std::string& picture_path)
     {
         json item;
@@ -457,12 +448,12 @@ private:
         return item;
     }
 
-    // 弯钢任务单图处理（检测算法未接入，当前仅预处理）：
+    // 弯钢任务单图处理：
     //   ① 按工位旋转：east_detect 左转 90°（逆时针）/ west_detect 右转 90°（顺时针），
     //      其余工位不旋转
     //   ② 按旋转后图像坐标配置的 wangang ROI 逐区域裁剪（支持多边形，多边形外像素置黑），
     //      存 wangang_section_crop_dir（为空则不保存）
-    //   state_flag   - 恒 "NA"（检测未上线），不作为异常告警依据
+    //   state_flag   - YES / NO / NG；未配置模型时为 NA
     //   source_path  - 请求的图片路径
     //   picture_path - 旋转后 ROI 标注结果图路径；路径为空/读图失败时回填请求原路径
     json buildWangangResult(const std::string& picture_path,
@@ -472,8 +463,8 @@ private:
                             const std::string& out_dir)
     {
         json item;
-        auto naResult = [&]() {
-            item["state_flag"] = "NA";
+        auto missingImageResult = [&]() {
+            item["state_flag"] = config_.wangang_model.empty() ? "NA" : "NG";
             item["source_path"] = picture_path;
             item["picture_path"] = picture_path;
             return item;
@@ -481,13 +472,13 @@ private:
 
         if (picture_path.empty()) {
             fout << "wangang image path empty" << std::endl;
-            return naResult();
+            return missingImageResult();
         }
 
         cv::Mat src_img = cv::imread(picture_path);
-        if (!src_img.data) {
+        if (src_img.empty()) {
             fout << "wangang empty image: " << picture_path << std::endl;
-            return naResult();
+            return missingImageResult();
         }
 
         Pipeline::OcrTfWgWangangResult wr =
@@ -506,27 +497,26 @@ private:
             tm* t = localtime(&currtime);
             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count() % 1000;
-            std::string folderPath = cv::format("%s\\wangang\\%s\\%04d%02d%02d",
-                config_.result_dir.c_str(), station_id.c_str(),
-                t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
-            FileHelper::ensureDirectoryExists(folderPath);
-
-            save_path = cv::format(
-                "%s\\%04d%02d%02d%02d%02d%02d_%03d_wangang.jpg",
-                folderPath.c_str(),
+            const std::string station_folder = station_id == "east_detect" || station_id == "west_detect"
+                ? station_id : "unknown";
+            const auto folder = std::filesystem::path(config_.result_dir) / "wangang" / station_folder /
+                cv::format("%04d%02d%02d", t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
+            FileHelper::ensureDirectoryExists(folder.string());
+            save_path = (folder / cv::format(
+                "%04d%02d%02d%02d%02d%02d_%03d_wangang.jpg",
                 t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
-                t->tm_hour, t->tm_min, t->tm_sec, (int)now_ms);
+                t->tm_hour, t->tm_min, t->tm_sec, (int)now_ms)).string();
         }
 
-        if (!wr.annotated_image.empty()) {
-            cv::imwrite(save_path, wr.annotated_image);
+        if (cv::imwrite(save_path, wr.annotated_image.empty() ? src_img : wr.annotated_image)) {
+            if (verbose) {
+                std::cout << "[INFO] Wangang annotated image saved: " << save_path << std::endl;
+            }
+            fout << "wangang annotated image saved: " << save_path << std::endl;
         } else {
-            cv::imwrite(save_path, src_img);
+            fout << "wangang could not save annotated image: " << save_path << std::endl;
+            save_path = picture_path;
         }
-        if (verbose) {
-            std::cout << "[INFO] Wangang annotated image saved: " << save_path << std::endl;
-        }
-        fout << "wangang annotated image saved: " << save_path << std::endl;
 
         // 保存弯钢 ROI 裁剪图（wangang_section_crop_dir 为空则不保存）
         if (!config_.wangang_section_crop_dir.empty() && !wr.section_crops.empty()) {
@@ -555,7 +545,7 @@ private:
             }
         }
 
-        item["state_flag"] = "NA";
+        item["state_flag"] = wr.state_flag;
         item["source_path"] = picture_path;
         item["picture_path"] = save_path;
 

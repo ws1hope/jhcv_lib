@@ -2,6 +2,7 @@
 
 #include "reel_diagnostics.h"
 #include "reel_region_tracker.h"
+#include "reel_motion_tracker.h"
 #include "reel_types.h"
 #include "reel_infer.h"
 #include "file_utils.h"
@@ -122,6 +123,8 @@ class TedaiJuanquPipeline {
     // 本次 process() 分阶段诊断快照（跨帧日志归因用）
     std::vector<ReelCameraDiagnostics> last_diagnostics_;
     // 盘卷进入区域事件（跨请求状态 + 本次结果）
+    void updateMotion(int camera_id, ReelCameraOutput &out, cv::Mat &image, long long now_ms);
+    ReelMotionTracker motion_tracker_;
     ReelRegionTracker enter_tracker_;
     std::vector<ReelEnterEvent> last_events_;
 };

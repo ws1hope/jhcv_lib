@@ -27,6 +27,7 @@ struct ReelRect {
     int height = 0;
     int type = 0;
     int location = 0;
+    std::string motion = "unknown";
 };
 
 // 旧版 liuzhiInfo 等价：单个 ROI（输送线内/输送线外/集卷）的多边形与起终点
@@ -70,6 +71,7 @@ struct ReelDetObject {
 
 // HTTP 响应的盘卷进入区域事件（每次请求每相机最多 1 条）
 struct ReelEnterEvent {
+    std::string motion = "unknown";
     std::string event_id;   // evt-<UUID>
     std::string type;       // enter=进入区域；leave=跨过出口感应线离开
     int camera_id = -1;

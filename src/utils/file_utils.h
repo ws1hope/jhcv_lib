@@ -337,6 +337,17 @@ struct TedaiJuanquEventConfig {
     int max_missed = 2;          // 轨迹连续未匹配多少次后淘汰
 };
 
+struct TedaiJuanquMotionConfig {
+    bool draw = true;
+    int jitter_px = 8;
+    int move_px = 16;
+    int confirm_samples = 3;
+    int stop_ms = 1000;
+    int timeout_ms = 5000;
+    int match_radius_px = 150;
+    int max_missed = 2;
+};
+
 struct TedaiJuanquServerConfig {
     std::string service_name = "tedai_juanqu";
     std::string host = "127.0.0.1";
@@ -356,6 +367,7 @@ struct TedaiJuanquServerConfig {
     std::string device = "cuda";
     std::vector<TedaiJuanquCameraConfig> cameras;
     TedaiJuanquEventConfig events;
+    TedaiJuanquMotionConfig motion;
 };
 
 struct ZbsltjConfig {

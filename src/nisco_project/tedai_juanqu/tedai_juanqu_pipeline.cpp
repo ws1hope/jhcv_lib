@@ -462,6 +462,76 @@ void TedaiJuanquPipeline::updateEnterEvents(int camera_id,
     }
 }
 
+void TedaiJuanquPipeline::updateMotion(int camera_id, ReelCameraOutput &out,
+                                      cv::Mat &image, long long now_ms)
+{
+    const auto rois = liuzhi_rois_.find(camera_id);
+    if (rois == liuzhi_rois_.end()) return;
+    std::vector<ReelRect> *regions[] = {&out.inside, &out.outside, &out.collect};
+    const char *names[] = {"inside", "outside", "collect"};
+    for (size_t r = 0; r < 3 && r < rois->second.size(); ++r) {
+        const auto &roi = rois->second[r];
+        if (roi.qishi_zhongzhi_points.size() < 2) continue;
+        const auto &q = roi.qishi_zhongzhi_points[0];
+        const auto &z = roi.qishi_zhongzhi_points[1];
+        auto pool = *regions[r];
+        // Include exiting event boxes so the trigger frame receives its motion.
+        for (const auto &ev : last_events_) {
+            if (ev.camera_id != camera_id || ev.roi_id != names[r] ||
+                ev.liuzhi_id != roi.liuzhi_id) continue;
+            auto same = [&](const ReelRect &b) {
+                return b.x == ev.x && b.y == ev.y && b.width == ev.width && b.height == ev.height;
+            };
+            if (std::none_of(pool.begin(), pool.end(), same)) {
+                ReelRect b;
+                b.x = ev.x; b.y = ev.y; b.width = ev.width; b.height = ev.height;
+                pool.push_back(b);
+            }
+        }
+        motion_tracker_.update(camera_id, int(r), roi.liuzhi_id, pool, q, z,
+                               now_ms, config_.motion);
+        for (size_t i = 0; i < regions[r]->size(); ++i)
+            (*regions[r])[i].motion = pool[i].motion;
+        for (auto &ev : last_events_) {
+            if (ev.camera_id != camera_id || ev.roi_id != names[r] ||
+                ev.liuzhi_id != roi.liuzhi_id) continue;
+            for (const auto &b : pool) {
+                if (b.x == ev.x && b.y == ev.y && b.width == ev.width && b.height == ev.height) {
+                    ev.motion = b.motion; break;
+                }
+            }
+        }
+        if (!config_.motion.draw || image.cols < 60 || image.rows < 60) continue;
+        const double length = std::hypot(double(z.x) - q.x, double(z.y) - q.y);
+        if (length < 1) continue;
+        for (const auto &b : pool) {
+            if (b.motion == "unknown") continue;
+            // Keep the marker above the existing detection label.
+            int y = b.y - b.height / 2 - 65;
+            if (y < 25) y = b.y - b.height / 2 + 25;
+            cv::Point center(std::clamp(b.x, 25, image.cols - 26),
+                             std::clamp(y, 25, image.rows - 26));
+            if (b.motion == "stopped") {
+                for (int offset : {-5, 5}) {
+                    cv::Point a = center + cv::Point(offset, -9);
+                    cv::Point c = center + cv::Point(offset, 9);
+                    cv::line(image, a, c, cv::Scalar(0, 0, 0), 7, cv::LINE_AA);
+                    cv::line(image, a, c, cv::Scalar(0, 255, 255), 3, cv::LINE_AA);
+                }
+            } else {
+                const double sign = b.motion == "forward" ? 1 : -1;
+                cv::Point delta(cvRound(sign * (z.x - double(q.x)) / length * 20),
+                                cvRound(sign * (z.y - double(q.y)) / length * 20));
+                const cv::Scalar color = sign > 0 ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255);
+                cv::arrowedLine(image, center - delta, center + delta,
+                                cv::Scalar(0, 0, 0), 7, cv::LINE_AA, 0, 0.35);
+                cv::arrowedLine(image, center - delta, center + delta,
+                                color, 3, cv::LINE_AA, 0, 0.35);
+            }
+        }
+    }
+}
+
 ReelDetector *TedaiJuanquPipeline::detector(int camera_id)
 {
     auto it = detectors_.find(camera_id);
@@ -604,6 +674,7 @@ std::vector<ReelCameraOutput> TedaiJuanquPipeline::process(
             out.read_picture_flag = 1;
             // 盘卷进入区域事件（仅检测成功的相机）
             updateEnterEvents(camera_id, out, diag.raw, src, event_now_ms);
+            if (diag.det_ok) updateMotion(camera_id, out, src, event_now_ms);
             // 保存任务并行执行（编码+写盘），本线程继续处理下一相机
             auto t_save0 = std::chrono::high_resolution_clock::now();
             size_t result_index = results.size();

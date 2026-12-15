@@ -113,6 +113,12 @@ class ReelTrackPipeline {
     // 最近一帧的绘制摘要（仅在标签内容变化时由 DLL 写日志）。
     const std::string& lastDrawSummary() const { return last_draw_summary_; }
 
+    // Per-frame diagnostics only; no changes to alarm or tracking decisions.
+    const std::vector<std::string>& lastAbnormalLogs() const
+    {
+        return last_abnormal_logs_;
+    }
+
   private:
     // 出生赋号：当天自增序号写入 box.order_number，并更新 last_reel_id_。
     void assignNewReelOrder(reelBoxMatch& box);
@@ -148,6 +154,7 @@ class ReelTrackPipeline {
     // 盘卷位置快照（本帧全量，DLL 层补时间戳后转成 C ABI）
     std::vector<ReelPositionInfo> positions_;
     std::string last_draw_summary_;  // 绘制摘要（标签变化时 DLL 记日志）
+    std::vector<std::string> last_abnormal_logs_;
 };
 
 } // namespace Pipeline

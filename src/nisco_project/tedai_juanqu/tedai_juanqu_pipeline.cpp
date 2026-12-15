@@ -675,16 +675,19 @@ std::vector<ReelCameraOutput> TedaiJuanquPipeline::process(
             // 盘卷进入区域事件（仅检测成功的相机）
             updateEnterEvents(camera_id, out, diag.raw, src, event_now_ms);
             if (diag.det_ok) updateMotion(camera_id, out, src, event_now_ms);
-            // 保存任务并行执行（编码+写盘），本线程继续处理下一相机
-            auto t_save0 = std::chrono::high_resolution_clock::now();
-            size_t result_index = results.size();
-            save_futures.emplace_back(result_index,
-                std::async(std::launch::async, [this, camera_id, src]() {
-                    return saveResultImage(camera_id, src);
-                }));
-            auto t_save1 = std::chrono::high_resolution_clock::now();
-            st.save_ms =
-                std::chrono::duration<double, std::milli>(t_save1 - t_save0).count();
+            // All cameras: save only when detection returned a target, before
+            // class/size/ROI filtering. Skipped frames keep an empty path.
+            if (diag.det_ok && !diag.raw.empty()) {
+                auto t_save0 = std::chrono::high_resolution_clock::now();
+                size_t result_index = results.size();
+                save_futures.emplace_back(result_index,
+                    std::async(std::launch::async, [this, camera_id, src]() {
+                        return saveResultImage(camera_id, src);
+                    }));
+                auto t_save1 = std::chrono::high_resolution_clock::now();
+                st.save_ms =
+                    std::chrono::duration<double, std::milli>(t_save1 - t_save0).count();
+            }
         }
 
         auto t_iter1 = std::chrono::high_resolution_clock::now();
@@ -1057,7 +1060,7 @@ void TedaiJuanquPipeline::detectReelExport(int camera_id, cv::Mat &src,
 
     auto t_assign0 = std::chrono::high_resolution_clock::now();
 
-    // 正常盘卷过滤：classid==0 且宽>50、高>30；异常盘卷 classid==1（本流程不输出）
+    // 正常盘卷过滤：classid==0 且宽>50、高>30；classid==1 仅画红框，不计入输出。
     const int set_reel_width_thresh = 50;
     const int set_reel_height_thresh = 30;
     std::vector<ReelDetObject> output_normal;
@@ -1172,6 +1175,31 @@ void TedaiJuanquPipeline::detectReelExport(int camera_id, cv::Mat &src,
         cv::rectangle(src, text_box, color_rec_1, cv::FILLED);
         cv::putText(src, class_string, cv::Point(box.x + 5, box.y - 10),
                     cv::FONT_HERSHEY_DUPLEX, 1, cv::Scalar(0, 0, 0), 2, 0);
+    }
+    // Camera 0: show every detected abnormal/small reel, including detections
+    // outside the counting polygons. This is visualization only.
+    const cv::Scalar abnormal_color(0, 0, 255);
+    for (const auto &obj : vec_obj) {
+        if (obj.classid != 1) continue;
+        const cv::Rect box(obj.rect.x - obj.rect.width / 2,
+                           obj.rect.y - obj.rect.height / 2,
+                           obj.rect.width, obj.rect.height);
+        cv::rectangle(src, box, abnormal_color, 2, cv::LINE_AA);
+        cv::circle(src, cv::Point(obj.rect.x, obj.rect.y), 4,
+                   abnormal_color, -1, cv::LINE_AA);
+        const std::string label = cv::format("abnormal %.2f", obj.prob);
+        int baseline = 0;
+        const cv::Size text_size = cv::getTextSize(
+            label, cv::FONT_HERSHEY_DUPLEX, 0.6, 1, &baseline);
+        const int x = std::max(0, std::min(box.x, src.cols - text_size.width - 8));
+        int y = box.y - text_size.height - baseline - 8;
+        if (y < 0) y = std::max(0, box.y + 4);
+        cv::rectangle(src, cv::Rect(x, y, text_size.width + 8,
+                                   text_size.height + baseline + 8),
+                      abnormal_color, cv::FILLED);
+        cv::putText(src, label, cv::Point(x + 4, y + text_size.height + 4),
+                    cv::FONT_HERSHEY_DUPLEX, 0.6, cv::Scalar(255, 255, 255),
+                    1, cv::LINE_AA);
     }
     auto t_draw1 = std::chrono::high_resolution_clock::now();
     st.post_draw_ms =

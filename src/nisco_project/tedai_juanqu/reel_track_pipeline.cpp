@@ -138,6 +138,7 @@ bool ReelTrackPipeline::init(const std::string &model_path, bool use_gpu,
     birth_events_.clear();
     positions_.clear();
     last_draw_summary_.clear();
+    last_abnormal_logs_.clear();
     on_reel_id_assigned_ = std::move(on_reel_id_assigned);
     return true;
 }
@@ -233,6 +234,8 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
                                OutputResultReelExportTargetTrack *output_params)
 {
     if (!valid()) return false;
+
+    last_abnormal_logs_.clear();
 
     // ========== 数组越界保护（旧版：输入数量超出 [0,10] 截断为 0） ==========
     int exist_prev_count = input_params.exist_region_previous_frame_boxCount;
@@ -790,6 +793,21 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
         } else if (matched_source == 1) {
             current_real_state_two = -1;
         }
+
+        // Log both the source label and the actual output station: the legacy
+        // mapping can differ, and diagnostics must reflect the returned flags.
+        const int output_station = matched_source == 2 ? 1 : 2;
+        const bool started = (output_station == 1 ? prev_station_one_real_state_
+                                                  : prev_station_two_real_state_) != -1;
+        last_abnormal_logs_.push_back(
+            "status=" + std::string(started ? "start" : "present") +
+            " classid=1 station=" + std::to_string(output_station) +
+            " source_station=" + std::to_string(matched_source) +
+            " center=(" + std::to_string(obj.rect.x) + "," +
+            std::to_string(obj.rect.y) + ") size=" +
+            std::to_string(obj.rect.width) + "x" + std::to_string(obj.rect.height) +
+            " confidence=" + std::to_string(obj.prob) +
+            " out_state=-1 alarm_trigger=" + (started ? "1" : "0"));
     }
     prev_reels_ = current_reels;
 
@@ -805,6 +823,20 @@ bool ReelTrackPipeline::detect(cv::Mat &src_image,
         if (prev_station_two_real_state_ != -1) {
             output_params->station_two_alarm_trigger = 1;
         }
+    }
+    // A clear means this frame has no abnormal detection for the station;
+    // it is not proof that the physical reel has left the camera.
+    if (prev_station_one_real_state_ == -1 && current_real_state_one == 0) {
+        last_abnormal_logs_.push_back(
+            "status=clear station=1 abnormal=0 out_state=" +
+            std::to_string(output_params->station_one_panjuan_out_state) +
+            " alarm_trigger=0");
+    }
+    if (prev_station_two_real_state_ == -1 && current_real_state_two == 0) {
+        last_abnormal_logs_.push_back(
+            "status=clear station=2 abnormal=0 out_state=" +
+            std::to_string(output_params->station_two_panjuan_out_state) +
+            " alarm_trigger=0");
     }
     prev_station_one_real_state_ = current_real_state_one;
     prev_station_two_real_state_ = current_real_state_two;

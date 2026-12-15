@@ -788,6 +788,11 @@ static unsigned char *Detect2Impl(unsigned char *inputImage, int nWidth,
         return NULL;
     }
 
+    for (const auto &entry : g_pipeline->lastAbnormalLogs()) {
+        WriteDebugLog("[ReelAbnormal] frame=" + std::to_string(captured_frame) +
+                      " " + entry);
+    }
+
     if (captured_frame != 0) {
         const int exist = output_params->exist_region_current_frame_boxCount;
         const int leave = output_params->leave_region_current_frame_boxCount;

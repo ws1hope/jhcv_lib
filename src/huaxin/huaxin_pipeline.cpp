@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 
 #include <opencv2/imgcodecs.hpp>
@@ -26,6 +27,7 @@ HuaxinPipeline::HuaxinPipeline(const HuaxinServerConfig& config)
 
 HuaxinPipelineResult HuaxinPipeline::process(const cv::Mat& image,
                                              const std::string& station_id,
+                                             const cv::Rect& prev_track_bbox,
                                              bool verbose)
 {
     HuaxinPipelineResult result;
@@ -42,6 +44,12 @@ HuaxinPipelineResult HuaxinPipeline::process(const cv::Mat& image,
     }
 
     auto t0 = std::chrono::high_resolution_clock::now();
+    auto finish = [&]() {
+        auto t1 = std::chrono::high_resolution_clock::now();
+        result.inference_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        result.annotated_image = createAnnotatedImage(image, result);
+        return result;
+    };
 
     // ---- 第一个检测模型 ----
     std::vector<cv::Mat> det1_imgs = {image};
@@ -64,65 +72,94 @@ HuaxinPipelineResult HuaxinPipeline::process(const cv::Mat& image,
         }
     }
 
-    // 找最左侧的框（bbox.x 最小）
-    int leftmost = -1;
-    for (int i = 0; i < (int)dets1.size(); i++) {
-        if (leftmost < 0 || dets1[i].bbox.x < dets1[leftmost].bbox.x) {
-            leftmost = i;
+    // ---- 选定跟踪目标 ----
+    const bool has_prev_track = prev_track_bbox.area() > 0;
+    int selected = -1;
+
+    if (has_prev_track) {
+        // 已有跟踪目标：按中心距离最近且不超过 motion_max_jump_px 匹配
+        const cv::Point2f prev_center(
+            prev_track_bbox.x + prev_track_bbox.width / 2.0f,
+            prev_track_bbox.y + prev_track_bbox.height / 2.0f);
+        const float max_dist = static_cast<float>(std::max(1, config_.motion_max_jump_px));
+        float best_dist = 0.0f;
+
+        for (int i = 0; i < (int)dets1.size(); i++) {
+            const auto& b = dets1[i].bbox;
+            const cv::Point2f c(b.x + b.width / 2.0f, b.y + b.height / 2.0f);
+            const float dx = c.x - prev_center.x;
+            const float dy = c.y - prev_center.y;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist <= max_dist && (selected < 0 || dist < best_dist)) {
+                selected = i;
+                best_dist = dist;
+            }
+        }
+
+        if (selected < 0) {
+            // 上一帧跟踪目标在本帧 det1 中丢失，本帧按消失处理，不切换新目标
+            result.track_lost = true;
+            result.failure_reason = "NO_LABEL";
+            if (verbose) {
+                std::cout << "[DEBUG] tracked target lost in det1" << std::endl;
+            }
+            return finish();
+        }
+
+        if (verbose) {
+            std::cout << "[DEBUG] continue tracked det1[" << selected << "]"
+                      << " dist=" << best_dist << std::endl;
+        }
+    } else {
+        // 当前没有跟踪目标：从蓝色有效检测范围内取最左框捕获
+        for (int i = 0; i < (int)dets1.size(); i++) {
+            const auto& b = dets1[i].bbox;
+            if ((int)active_roi_poly_.size() >= 3) {
+                cv::Point2f center(b.x + b.width / 2.0f, b.y + b.height / 2.0f);
+                if (cv::pointPolygonTest(active_roi_poly_, center, false) < 0) {
+                    continue;
+                }
+            }
+            if (selected < 0 || b.x < dets1[selected].bbox.x) {
+                selected = i;
+            }
+        }
+
+        if (selected < 0) {
+            result.failure_reason = "NO_LABEL";
+            if (verbose) {
+                std::cout << "[DEBUG] no det1 target inside valid_roi" << std::endl;
+            }
+            return finish();
+        }
+
+        if (verbose) {
+            std::cout << "[DEBUG] acquired det1[" << selected << "]" << std::endl;
         }
     }
 
-    if (leftmost < 0) {
-        // 第一个模型无输出，直接出结果图
-        result.failure_reason = "NO_LABEL";
-        auto t1 = std::chrono::high_resolution_clock::now();
-        result.inference_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        result.annotated_image = createAnnotatedImage(image, result);
-        return result;
-    }
-
-    result.leftmost_index = leftmost;
-    const Detection& sel = dets1[leftmost];
-
+    const Detection& sel = dets1[selected];
     cv::Rect roi = InferHelper::safeROI(
         sel.bbox.x, sel.bbox.y, sel.bbox.width, sel.bbox.height,
         image.cols, image.rows);
     if (roi.area() <= 0) {
+        if (has_prev_track) {
+            result.track_lost = true;
+        }
         result.failure_reason = "NO_LABEL";
-        auto t1 = std::chrono::high_resolution_clock::now();
-        result.inference_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        result.annotated_image = createAnnotatedImage(image, result);
-        return result;
+        return finish();
     }
-    result.leftmost_roi = roi;
+
+    result.tracked_index = selected;
+    result.tracked_det_bbox = sel.bbox;
+    result.tracked_roi = roi;
 
     if (verbose) {
-        std::cout << "  leftmost det1[" << leftmost << "] roi=(" << roi.x << "," << roi.y
+        std::cout << "  tracked det1[" << selected << "] roi=(" << roi.x << "," << roi.y
                   << "," << roi.width << "," << roi.height << ")" << std::endl;
     }
 
-    // ---- 有效检测范围（当前工位 valid_roi 多边形）检查 ----
-    // 最左框的中心点在多边形内才送入 det2
-    if ((int)active_roi_poly_.size() >= 3) {
-        cv::Point center(roi.x + roi.width / 2, roi.y + roi.height / 2);
-        bool center_in_roi = cv::pointPolygonTest(active_roi_poly_, center, false) >= 0;
-
-        if (verbose) {
-            std::cout << "[DEBUG] valid_roi center=(" << center.x << "," << center.y
-                      << ") in_roi=" << (center_in_roi ? "true" : "false") << std::endl;
-        }
-
-        if (!center_in_roi) {
-            result.det2_skipped = true;
-            result.failure_reason = "NO_LABEL";
-            auto t1 = std::chrono::high_resolution_clock::now();
-            result.inference_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            result.annotated_image = createAnnotatedImage(image, result);
-            return result;
-        }
-    }
-
-    // ---- 第二个检测模型：最左框裁剪送检 ----
+    // ---- 第二个检测模型：跟踪目标裁剪送检 ----
     cv::Mat crop = image(roi).clone();
     if (crop.channels() == 1) {
         cv::Mat crop_bgr;
@@ -133,9 +170,6 @@ HuaxinPipelineResult HuaxinPipeline::process(const cv::Mat& image,
     std::vector<cv::Mat> det2_imgs = {crop};
     std::vector<DetectionResult> det2_results;
     det2_->process(det2_imgs, det2_results);
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    result.inference_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     DetectionResult det2_result = det2_results.empty() ? DetectionResult{} : det2_results[0];
 
@@ -176,9 +210,7 @@ HuaxinPipelineResult HuaxinPipeline::process(const cv::Mat& image,
     if (result.all_results.empty()) {
         result.failure_reason = "NO_LABEL";
     }
-    result.annotated_image = createAnnotatedImage(image, result);
-
-    return result;
+    return finish();
 }
 
 cv::Mat HuaxinPipeline::createAnnotatedImage(
@@ -192,18 +224,12 @@ cv::Mat HuaxinPipeline::createAnnotatedImage(
         cv::polylines(annotated, active_roi_poly_, true, cv::Scalar(255, 0, 0), 4);
     }
 
-    // 因有效检测范围覆盖不足而跳过 det2：图上标注
-    if (result.det2_skipped) {
-        cv::putText(annotated, "OUT OF ROI", cv::Point(10, 60),
-                    cv::FONT_HERSHEY_SIMPLEX, 2.0, cv::Scalar(255, 0, 0), 5);
-    }
-
-    // 第一个检测模型：送入第二个模型的框为绿色，其余为红色，左上角写置信度
+    // 第一个检测模型：跟踪目标框为绿色，其余为红色，左上角写置信度
     for (int i = 0; i < (int)result.det1_detections.size(); i++) {
         const auto& d = result.det1_detections[i];
-        bool is_leftmost = (i == result.leftmost_index);
-        cv::Scalar color = is_leftmost ? cv::Scalar(0, 255, 0)   // 绿色
-                                       : cv::Scalar(0, 0, 255);  // 红色
+        bool is_tracked = (i == result.tracked_index);
+        cv::Scalar color = is_tracked ? cv::Scalar(0, 255, 0)   // 绿色
+                                      : cv::Scalar(0, 0, 255);  // 红色
         cv::rectangle(annotated, d.bbox, color, 4);
 
         // 框的中心点，与框同色

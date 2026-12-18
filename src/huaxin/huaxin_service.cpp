@@ -31,10 +31,13 @@ int64_t nowMilliseconds()
 }
 
 struct MotionState {
+    bool has_track = false;
+    cv::Rect track_bbox;              // 上一帧跟踪目标的 det1 原始 bbox（用于跨帧匹配）
     bool has_anchor = false;
     bool has_last_center = false;
-    cv::Point2f anchor;
+    cv::Point2f anchor;               // 运动方向累计的基准点
     cv::Point2f last_center;
+    std::string pending_direction;    // 已累计的同向移动方向："" / "forward" / "back"
     std::string heat;
     cv::Size image_size;
     int64_t last_seen_ms = 0;
@@ -46,8 +49,9 @@ struct MotionDecision {
     bool updated = false;       // 本帧是否真正做了运动判定
     bool reset = false;         // 本帧是否发生状态重置
     bool has_reference = false; // 是否有可画的判基准点
+    bool has_current = false;   // 本帧是否有可画的当前中心点（消失帧没有）
     cv::Point2f reference;      // 本次比较所用的 anchor（更新前）
-    cv::Point2f current;        // 当前最左框中心
+    cv::Point2f current;        // 当前跟踪框中心
 };
 
 void putTextOutlined(cv::Mat& image, const std::string& text, cv::Point org,
@@ -75,6 +79,10 @@ void drawMotionDebug(cv::Mat& image, const MotionDecision& decision)
         state_color = cv::Scalar(0, 255, 0);
     } else if (decision.state == "back") {
         state_color = cv::Scalar(0, 0, 255);
+    }
+
+    if (!decision.has_current) {
+        return;
     }
 
     const cv::Point cur(cvRound(decision.current.x), cvRound(decision.current.y));
@@ -206,65 +214,168 @@ public:
     }
 
 private:
-    MotionDecision updateMotion(const std::string& station_id,
-                                const std::string& heat_number,
-                                const cv::Point2f& center,
-                                const cv::Size& image_size,
-                                int64_t now_ms, bool verbose,
-                                std::ofstream& fout)
+    // 炉号变化 / 图像尺寸变化 / 超时：静默清空该工位状态（不报告旧目标的运动）
+    void resetSequenceIfNeeded(const std::string& station_id,
+                               const std::string& heat_number,
+                               const cv::Size& image_size,
+                               int64_t now_ms)
+    {
+        auto it = motion_states_.find(station_id);
+        if (it == motion_states_.end()) {
+            return;
+        }
+        const MotionState& state = it->second;
+        const bool active = state.has_track || state.has_anchor ||
+                            !state.pending_direction.empty();
+        if (!active) {
+            return;
+        }
+        if (state.heat != heat_number ||
+            state.image_size != image_size ||
+            now_ms - state.last_seen_ms > config_.motion_reset_timeout_ms) {
+            motion_states_.erase(it);
+        }
+    }
+
+    // 更新跟踪目标与运动累计：
+    // - det2 有结果：目标仍在视野内，累计同向移动，本帧 motion 仍返回 still
+    // - det2 无结果 / det1 匹配不到上一帧目标：目标消失，报告累计方向并清空状态
+    MotionDecision updateMotionAndTracking(const std::string& station_id,
+                                           const std::string& heat_number,
+                                           const cv::Size& image_size,
+                                           int64_t now_ms,
+                                           const Pipeline::HuaxinPipelineResult& pr,
+                                           bool verbose,
+                                           std::ofstream& fout)
     {
         MotionDecision decision;
-        if (!config_.motion_enable) {
+        decision.updated = config_.motion_enable;
+
+        auto it = motion_states_.find(station_id);
+        const bool had_track = (it != motion_states_.end() && it->second.has_track);
+
+        auto reportDisappear = [&](MotionState& state) {
+            if (config_.motion_enable) {
+                decision.state = state.pending_direction.empty()
+                                     ? "still"
+                                     : state.pending_direction;
+                decision.reset = true;
+                decision.has_current = false;
+                decision.has_reference = false;
+                if (verbose) {
+                    std::cout << "[DEBUG] motion disappear station=" << station_id
+                              << " -> " << decision.state << std::endl;
+                }
+                if (fout.is_open()) {
+                    fout << "motion disappear station:" << station_id
+                         << " heat:" << heat_number
+                         << " result:" << decision.state << std::endl;
+                }
+            }
+            motion_states_.erase(station_id);
+        };
+
+        if (pr.track_lost) {
+            if (had_track) {
+                reportDisappear(it->second);
+            } else {
+                motion_states_.erase(station_id);
+                decision.updated = false;
+            }
             return decision;
         }
 
-        decision.updated = true;
+        const bool roi_valid = pr.tracked_index >= 0 &&
+                               pr.tracked_roi.area() > 0 &&
+                               !pr.track_lost;
+        if (!roi_valid) {
+            if (had_track) {
+                reportDisappear(it->second);
+            } else {
+                motion_states_.erase(station_id);
+                decision.updated = false;
+            }
+            return decision;
+        }
+
+        const cv::Point2f center(pr.tracked_roi.x + pr.tracked_roi.width / 2.0f,
+                                 pr.tracked_roi.y + pr.tracked_roi.height / 2.0f);
         decision.current = center;
+        decision.has_current = true;
+
+        // 目标是否存在以 det2 是否有检测结果为准
+        if (pr.det2_targets.empty()) {
+            if (had_track) {
+                reportDisappear(it->second);
+            } else {
+                motion_states_.erase(station_id);
+                decision.updated = false;
+            }
+            return decision;
+        }
 
         MotionState& state = motion_states_[station_id];
 
-        bool reset = false;
-        if (state.has_anchor) {
-            if (state.heat != heat_number ||
-                state.image_size != image_size ||
-                now_ms - state.last_seen_ms > config_.motion_reset_timeout_ms) {
-                reset = true;
-            } else if (state.has_last_center) {
-                float jump_x = center.x - state.last_center.x;
-                float jump_y = center.y - state.last_center.y;
-                float jump = std::sqrt(jump_x * jump_x + jump_y * jump_y);
-                if (jump > config_.motion_max_jump_px) {
-                    reset = true;
-                }
-            }
-        }
-        if (reset) {
-            decision.reset = true;
+        if (!had_track) {
+            // 新捕获目标：建立跟踪和运动基准点，本帧返回 still
             state = MotionState{};
+            state.has_track = true;
+            state.track_bbox = pr.tracked_det_bbox;
+            state.heat = heat_number;
+            state.image_size = image_size;
+            state.last_seen_ms = now_ms;
+            state.has_anchor = true;
+            state.has_last_center = true;
+            state.anchor = center;
+            state.last_center = center;
+            if (verbose) {
+                std::cout << "[DEBUG] motion acquire target station=" << station_id
+                          << " center=(" << center.x << "," << center.y << ")" << std::endl;
+            }
+            return decision;
         }
 
+        // 继续跟踪同一目标
+        state.has_track = true;
+        state.track_bbox = pr.tracked_det_bbox;
         state.heat = heat_number;
         state.image_size = image_size;
         state.last_seen_ms = now_ms;
+
+        if (!config_.motion_enable) {
+            decision.has_reference = false;
+            return decision;
+        }
 
         if (!state.has_anchor) {
             state.has_anchor = true;
             state.has_last_center = true;
             state.anchor = center;
             state.last_center = center;
+            state.pending_direction.clear();
+            decision.has_reference = false;
             return decision;
         }
 
         decision.reference = state.anchor;
         decision.has_reference = true;
 
-        float dx = center.x - state.anchor.x;
-        float dy = center.y - state.anchor.y;
-        int min_move = config_.motion_min_move_px > 0 ? config_.motion_min_move_px : 1;
+        const float dx = center.x - state.anchor.x;
+        const float dy = center.y - state.anchor.y;
+        const int min_move = config_.motion_min_move_px > 0
+                                 ? config_.motion_min_move_px
+                                 : 1;
 
-        std::string motion = "still";
         if (std::fabs(dx) >= static_cast<float>(min_move)) {
-            motion = (dx < 0.0f) ? "forward" : "back";
+            const std::string dir = (dx < 0.0f) ? "forward" : "back";
+            if (!state.pending_direction.empty() &&
+                state.pending_direction != dir) {
+                if (verbose) {
+                    std::cout << "[DEBUG] motion direction reversed station=" << station_id
+                              << " " << state.pending_direction << " -> " << dir << std::endl;
+                }
+            }
+            state.pending_direction = dir;
             state.anchor = center;
         }
         state.last_center = center;
@@ -274,16 +385,22 @@ private:
             std::cout << "[DEBUG] motion station=" << station_id
                       << " dx=" << dx << " dy=" << dy
                       << " min_move=" << min_move
-                      << " -> " << motion << std::endl;
+                      << " pending=" << (state.pending_direction.empty()
+                                             ? "none"
+                                             : state.pending_direction)
+                      << " -> still" << std::endl;
         }
         if (fout.is_open()) {
             fout << "motion station:" << station_id
                  << " heat:" << heat_number
                  << " dx:" << dx << " dy:" << dy
-                 << " result:" << motion << std::endl;
+                 << " pending:" << (state.pending_direction.empty()
+                                        ? "none"
+                                        : state.pending_direction)
+                 << " result:still" << std::endl;
         }
 
-        decision.state = motion;
+        decision.state = "still";
         return decision;
     }
 
@@ -294,7 +411,7 @@ private:
     //                  READ_ERROR / RECOGNIZE_ERROR / SAVE_ERROR
     //   result       - 成功时为铸坯端面识别结果，失败时固定为 ""
     //   picture_path - 结果图保存路径（输入图目录\results\station_<id>\<OK|NG>\原文件名）
-    //   motion       - 最左框运动方向：forward/back/still
+    //   motion       - 跟踪目标消失时报告累计运动方向：forward/back/still
     json buildResult(const std::string& picture_path,
                      const std::string& station_id,
                      const std::string& heat_number,
@@ -347,9 +464,18 @@ private:
         }
 
         // 4. 模型推理/识别
+        // 炉号/尺寸/超时变化时先静默清空该工位上一轮跟踪和运动状态
+        resetSequenceIfNeeded(station_id, heat_number, src_img.size(), now_ms);
+
+        cv::Rect prev_track_bbox;
+        auto state_it = motion_states_.find(station_id);
+        if (state_it != motion_states_.end() && state_it->second.has_track) {
+            prev_track_bbox = state_it->second.track_bbox;
+        }
+
         Pipeline::HuaxinPipelineResult pr;
         try {
-            pr = pipeline_->process(src_img, station_id, verbose);
+            pr = pipeline_->process(src_img, station_id, prev_track_bbox, verbose);
         } catch (const std::exception& e) {
             setFailure("RECOGNIZE_ERROR");
             item["picture_path"] = picture_path;
@@ -363,16 +489,10 @@ private:
         }
         total_inference_ms += pr.inference_time_ms;
 
-        // 只有最左框仍在有效检测范围内时才更新运动方向状态
-        std::string motion = "still";
-        MotionDecision decision;
-        if (pr.leftmost_index >= 0 && !pr.det2_skipped && pr.leftmost_roi.area() > 0) {
-            cv::Point2f center(pr.leftmost_roi.x + pr.leftmost_roi.width / 2.0f,
-                               pr.leftmost_roi.y + pr.leftmost_roi.height / 2.0f);
-            decision = updateMotion(station_id, heat_number, center, src_img.size(),
-                                    now_ms, verbose, fout);
-            motion = decision.state;
-        }
+        // 跟踪目标存在性以 det2 结果为准；运动方向在目标消失帧才报告
+        MotionDecision decision = updateMotionAndTracking(
+            station_id, heat_number, src_img.size(), now_ms, pr, verbose, fout);
+        std::string motion = decision.state;
         item["motion"] = motion;
 
         // 5. 识别结果判定

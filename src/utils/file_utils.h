@@ -132,18 +132,20 @@ struct HuaxinServerConfig {
     int port = 8087;
     std::string url_path = "/";  // HTTP POST 端点路径，完全由 config 定义（如 "/" 或 "/huaxin"）
     std::string log_dir = "D:\\CharacterDetect\\log";
-    std::string det1_model;      // 第一个目标检测模型（定位，取最左框）
+    std::string det1_model;      // 第一个目标检测模型（定位；蓝区内捕获后跨帧跟踪）
     std::string det2_model;      // 第二个目标检测模型（铸坯端面识别）
     std::string device = "cuda";
     // 有效检测范围（按工位区分，station_id 匹配请求里的 station_id）：
-    // 只有最左框中心点在对应多边形内时才送入 det2
+    // 无跟踪目标时，从中心点落在对应多边形（蓝色区域）内的 det1 框取最左者捕获；
+    // 捕获后跨帧跟踪，不再要求仍在多边形内，直到 det2 检测不到
     std::vector<HuaxinValidRoi> valid_rois;
-    // 目标运动方向判定：仅比较 bbox 中心 x 相对上次确认方向位置的位移。
-    // |dx| < min_move_px 视为 still，避免检测框抖动造成误判。
+    // 目标运动方向累计：仅比较跟踪目标框中心 x 相对基准点的位移。
+    // 同向移动累计，反向清空重计，静止帧不打断；目标消失（det2 无结果/det1 匹配不到）
+    // 的那一帧才输出 forward/back。
     bool motion_enable = true;
     int motion_min_move_px = 10;
     int motion_reset_timeout_ms = 3000;
-    int motion_max_jump_px = 200;
+    int motion_max_jump_px = 200;  // 跨帧跟踪匹配的最大中心距离（px）
 };
 
 // 单个工位的有效检测范围：station_id -> N 点多边形顶点（图像坐标）

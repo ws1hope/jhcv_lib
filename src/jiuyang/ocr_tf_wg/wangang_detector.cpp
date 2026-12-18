@@ -5,7 +5,6 @@
 #include <cmath>
 #include <iterator>
 #include <opencv2/imgproc.hpp>
-#include <set>
 #include <string>
 #include <utility>
 
@@ -52,45 +51,7 @@ int pairedDirection(double left, double right, double threshold)
     return 0;
 }
 
-std::set<int> sustainedDirections(const std::vector<WangangWindow>& windows, int step)
-{
-    std::set<int> directions;
-    int run_length = 0;
-    int run_start = 0;
-    int previous = 0;
-    for (const auto& window : windows) {
-        if (window.direction != previous || window.direction == 0) {
-            run_start = window.start;
-            run_length = 0;
-        }
-        previous = window.direction;
-        if (previous != 0 && ++run_length >= 3 && std::abs(window.start - run_start) >= 2 * step) {
-            directions.insert(previous);
-        }
-    }
-    return directions;
-}
-
-bool offsetGrowsTowardEnd(const std::vector<WangangWindow>& windows)
-{
-    const int third = std::max(1, static_cast<int>(windows.size()) / 3);
-    for (const int direction : sustainedDirections(windows, body_step)) {
-        std::vector<double> offsets;
-        std::vector<double> thresholds;
-        for (const auto& window : windows) {
-            offsets.push_back(std::min(direction * window.left_offset, direction * window.right_offset));
-            thresholds.push_back(window.threshold);
-        }
-        const auto count = static_cast<int>(offsets.size());
-        if (median(offsets, count - third, third) - median(offsets, 0, third) >=
-            0.5 * quantile(std::move(thresholds), 0.5)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-std::set<int> scanTips(const Edges& residuals, const std::vector<double>& expected_width,
+void scanTips(const Edges& residuals, const std::vector<double>& expected_width,
                        std::vector<WangangWindow>& samples)
 {
     const int length = static_cast<int>(expected_width.size());
@@ -99,7 +60,7 @@ std::set<int> scanTips(const Edges& residuals, const std::vector<double>& expect
     const int step = std::max(1, height / 8);
     const int quarter = length / 4;
     const int last_start = quarter - separation - height;
-    if (last_start < 2 * step) return {};
+    if (last_start < 2 * step) return;
 
     Edges medians;
     for (size_t side = 0; side < medians.size(); ++side) {
@@ -115,7 +76,6 @@ std::set<int> scanTips(const Edges& residuals, const std::vector<double>& expect
     }
     const double noise_floor = 1.25 * quantile(std::move(middle_changes), 0.95);
 
-    std::set<int> found;
     for (const bool bottom : {false, true}) {
         std::vector<WangangWindow> windows;
         for (int distance = 0; distance <= last_start; distance += step) {
@@ -132,11 +92,121 @@ std::set<int> scanTips(const Edges& residuals, const std::vector<double>& expect
             }
             windows.push_back({start, height, reference, left, right, threshold, direction});
         }
-        const auto sustained = sustainedDirections(windows, step);
-        found.insert(sustained.begin(), sustained.end());
         samples.insert(samples.end(), windows.begin(), windows.end());
     }
-    return found;
+}
+
+constexpr double min_turn = 0.8;
+constexpr double degrees_per_radian = 180.0 / CV_PI;
+
+struct EdgeFit {
+    double gradient;
+    double intercept;
+
+    double at(double y) const { return intercept + gradient * y; }
+};
+
+EdgeFit fitEdge(const std::vector<double>& edge, int start, int count)
+{
+    // A short contour defect must not tilt the reference used for extrapolation.
+    std::vector<double> gradients;
+    gradients.reserve(count * (count - 1) / 2);
+    for (int a = start; a < start + count; ++a) {
+        for (int b = a + 1; b < start + count; ++b) {
+            gradients.push_back((edge[b] - edge[a]) / (b - a));
+        }
+    }
+    const double gradient = quantile(std::move(gradients), 0.5);
+    std::vector<double> intercepts;
+    intercepts.reserve(count);
+    for (int y = start; y < start + count; ++y) intercepts.push_back(edge[y] - gradient * y);
+    return {gradient, quantile(std::move(intercepts), 0.5)};
+}
+
+double sustainedDeparture(const Edges& edges, const std::array<EdgeFit, 2>& reference,
+                          int start, int count, int direction)
+{
+    // Check three non-overlapping blocks in the outer half of the comparison segment.
+    double departure = 0;
+    for (int block = 0; block < 3; ++block) {
+        const int begin = start + count * block / 3;
+        const int end = start + count * (block + 1) / 3;
+        for (size_t side = 0; side < edges.size(); ++side) {
+            double sum = 0;
+            for (int y = begin; y < end; ++y) {
+                sum += direction * (edges[side][y] - reference[side].at(y));
+            }
+            const double mean = sum / (end - begin);
+            departure = (block == 0 && side == 0) ? mean : std::min(departure, mean);
+        }
+    }
+    return departure;
+}
+
+void scanBends(const Edges& edges, WangangDetection& result)
+{
+    const int length = static_cast<int>(edges[0].size());
+    const int block_size = std::max(5, length / 160);
+    const int blocks = length / block_size;
+    Edges smooth;
+    for (int block = 0; block < blocks; ++block) {
+        const int start = block * block_size;
+        for (size_t side = 0; side < edges.size(); ++side) {
+            smooth[side].push_back(median(edges[side], start, block_size));
+        }
+        result.centerline.emplace_back(
+            cvRound((smooth[0].back() + smooth[1].back()) / 2),
+            result.first_row + start + block_size / 2);
+    }
+
+    double best_score = -1;
+    for (const int span : {std::max(10, blocks / 20), std::max(12, blocks / 10),
+                           std::max(12, blocks / 5)}) {
+        for (int split = span; split + span <= blocks; ++split) {
+            const std::array<EdgeFit, 2> before = {
+                fitEdge(smooth[0], split - span, span), fitEdge(smooth[1], split - span, span)};
+            const std::array<EdgeFit, 2> after = {
+                fitEdge(smooth[0], split, span), fitEdge(smooth[1], split, span)};
+            const auto angle = [block_size](double gradient) {
+                return std::atan(gradient / block_size) * degrees_per_radian;
+            };
+            const double angle_before = angle((before[0].gradient + before[1].gradient) / 2);
+            const double angle_after = angle((after[0].gradient + after[1].gradient) / 2);
+            const double turn = angle_after - angle_before;
+            const int direction = turn >= 0 ? 1 : -1;
+            const double left_turn = direction * (angle(after[0].gradient) - angle(before[0].gradient));
+            const double right_turn = direction * (angle(after[1].gradient) - angle(before[1].gradient));
+            if (std::min(left_turn, right_turn) < min_turn / 2) continue;
+
+            const int outer = span / 2;
+            const double offset = std::max(
+                sustainedDeparture(smooth, before, split + span - outer, outer, direction),
+                sustainedDeparture(smooth, after, split - span, outer, direction));
+            const double width = smooth[1][split] - smooth[0][split] + 1;
+            const double threshold = std::max(2.5, 0.04 * width);
+            const double score = std::min(std::abs(turn) / min_turn, offset / threshold);
+            if (score <= best_score) continue;
+
+            best_score = score;
+            result.bend_row = result.first_row + split * block_size;
+            result.fit_length = span * block_size;
+            result.angle_before = angle_before;
+            result.angle_after = angle_after;
+            result.sustained_offset = offset;
+            result.offset_threshold = threshold;
+            const auto point = [&](const std::array<EdgeFit, 2>& fit, int block) {
+                return cv::Point(cvRound((fit[0].at(block) + fit[1].at(block)) / 2),
+                                 result.centerline[block].y);
+            };
+            result.before_start = point(before, split - span);
+            result.before_end = point(before, split - 1);
+            result.after_start = point(after, split);
+            result.after_end = point(after, split + span - 1);
+        }
+    }
+    result.bent = best_score >= 1;
+    result.reason = result.bent ? "Sustained change in steel direction"
+                                : "No sustained change in steel direction";
 }
 
 } // namespace
@@ -204,21 +274,16 @@ WangangDetection detectWangang(const cv::Mat& mask)
     std::vector<double> expected_width;
     for (int i = 0; i < length; ++i) {
         const double width = baseline[1][i] - baseline[0][i] + 1;
-        if (width <= 0) {
-            result.reason = "Baseline does not predict a positive steel width";
-            return result;
-        }
-        expected_width.push_back(width);
+        // The extrapolated legacy baselines can cross near a narrow tip.
+        // Their width is used only by the comparison charts.
+        expected_width.push_back(std::max(1.0, width));
         result.left_baseline.emplace_back(cvRound(baseline[0][i]), result.first_row + i);
         result.right_baseline.emplace_back(cvRound(baseline[1][i]), result.first_row + i);
     }
 
     const double noise_floor = 2 * quantile(std::move(middle_errors), 0.95);
-    std::vector<WangangWindow> top;
-    std::vector<WangangWindow> bottom;
     const int last_start = length - body_height;
     for (int start = 0;; start = std::min(start + body_step, last_start)) {
-        const double center = start + (body_height - 1) / 2.0;
         const double left = median(residuals[0], start, body_height);
         const double right = median(residuals[1], start, body_height);
         const double threshold = std::max({2.0, noise_floor,
@@ -226,26 +291,11 @@ WangangDetection detectWangang(const cv::Mat& mask)
         const WangangWindow window{start, body_height, -1, left, right, threshold,
                                    pairedDirection(left, right, threshold)};
         result.body_windows.push_back(window);
-        if (center < top_limit) top.push_back(window);
-        if (center > bottom_limit) bottom.push_back(window);
         if (start == last_start) break;
     }
-    std::reverse(top.begin(), top.end());
-    const auto local_directions = scanTips(residuals, expected_width, result.tip_windows);
-    auto directions = sustainedDirections(result.body_windows, body_step);
-    directions.insert(local_directions.begin(), local_directions.end());
+    scanTips(residuals, expected_width, result.tip_windows);
     result.valid = true;
-    if (directions.size() == 2) {
-        result.reason = "Sustained offsets in opposite directions";
-    } else if (offsetGrowsTowardEnd(top) || offsetGrowsTowardEnd(bottom)) {
-        result.bent = true;
-        result.reason = "Sustained same-side offset";
-    } else if (!local_directions.empty()) {
-        result.bent = true;
-        result.reason = "Sustained same-side change near a tip";
-    } else {
-        result.reason = "No sustained end bend";
-    }
+    scanBends(edges, result);
     return result;
 }
 
@@ -270,21 +320,15 @@ void drawWangangDetection(cv::Mat& image, const cv::Rect& region, const WangangD
             cv::line(image, result.left_baseline[i] + offset, result.right_baseline[i] + offset,
                      gray, 2, cv::LINE_AA);
         }
-        const auto mark = [&](const std::vector<WangangWindow>& windows, const cv::Scalar& color) {
-            for (const auto& window : windows) {
-                if (!window.direction) continue;
-                const int i = window.start + window.height / 2;
-                cv::line(image, result.left_edge[i] + offset + cv::Point(-8, 0),
-                         result.right_edge[i] + offset + cv::Point(8, 0), color, 2, cv::LINE_AA);
-                if (window.reference_start >= 0) {
-                    const int ref = window.reference_start + window.height / 2;
-                    cv::line(image, result.left_edge[ref] + offset, result.right_edge[ref] + offset,
-                             gray, 1, cv::LINE_AA);
-                }
-            }
-        };
-        mark(result.body_windows, orange);
-        mark(result.tip_windows, cv::Scalar(80, 235, 110));
+        drawEdge(result.centerline, cv::Scalar(175, 175, 175), 1);
+        if (result.bend_row >= 0) {
+            cv::line(image, result.before_start + offset, result.before_end + offset,
+                     cv::Scalar(255, 255, 0), 2, cv::LINE_AA);
+            cv::line(image, result.after_start + offset, result.after_end + offset,
+                     cv::Scalar(255, 100, 255), 2, cv::LINE_AA);
+            cv::circle(image, cv::Point(result.after_start.x, result.bend_row) + offset,
+                       6, status_color, 2, cv::LINE_AA);
+        }
     }
     std::string label = std::string("Wangang ") + (result.bent ? "YES" : result.valid ? "NO" : "NG");
     const cv::Point text_pos(region.x + 4, std::max(20, region.y - 8));
@@ -293,6 +337,121 @@ void drawWangangDetection(cv::Mat& image, const cv::Rect& region, const WangangD
         image.cols - text_pos.x) label = detail;
     cv::putText(image, label, text_pos, cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(), 4, cv::LINE_AA);
     cv::putText(image, label, text_pos, cv::FONT_HERSHEY_SIMPLEX, 0.6, status_color, 1, cv::LINE_AA);
+}
+
+cv::Mat createWangangDiagnostic(const cv::Mat& crop, const cv::Mat& mask,
+                               const cv::Rect& region, const WangangDetection& result)
+{
+    const int height = std::max(1100, std::min(2400, crop.rows + 360));
+    cv::Mat canvas(height, 1800, CV_8UC3, cv::Scalar(24, 24, 24));
+    const cv::Scalar white(235, 235, 235), gray(155, 155, 155);
+    const cv::Scalar left_color(255, 190, 70), right_color(60, 165, 255);
+    auto text = [&](const std::string& value, int x, int y, cv::Scalar color) {
+        cv::putText(canvas, value, {x, y}, cv::FONT_HERSHEY_SIMPLEX, 0.56, color, 1, cv::LINE_AA);
+    };
+    text(std::string("WANGANG diagnostic v2 | ") +
+         (result.bent ? "YES" : result.valid ? "NO" : "NG") + " | " + result.reason, 20, 28, white);
+    text(cv::format("Rotated ROI: x=%d y=%d w=%d h=%d | mask=%dx%d foreground=%d",
+        region.x, region.y, region.width, region.height, mask.cols, mask.rows,
+        mask.empty() ? 0 : cv::countNonZero(mask)), 20, 55, white);
+    text("Source crop", 20, 92, white);
+    text("Mask overlay (green 25%)", 320, 92, white);
+    text("Centerline + fitted directions", 620, 92, white);
+    auto tile = [&](const cv::Mat& input, int x, bool nearest) {
+        if (input.empty()) { text("Unavailable", x, 125, gray); return; }
+        cv::Mat bgr;
+        if (input.channels() == 1) cv::cvtColor(input, bgr, cv::COLOR_GRAY2BGR);
+        else bgr = input;
+        const double scale = std::min(280.0 / bgr.cols, (height - 140.0) / bgr.rows);
+        cv::Mat resized;
+        cv::resize(bgr, resized, {std::max(1, cvRound(bgr.cols * scale)),
+                                 std::max(1, cvRound(bgr.rows * scale))}, 0, 0,
+                   nearest ? cv::INTER_NEAREST : cv::INTER_AREA);
+        resized.copyTo(canvas(cv::Rect(x, 110, resized.cols, resized.rows)));
+    };
+    tile(crop, 20, false);
+    cv::Mat mask_overlay;
+    if (!mask.empty()) {
+        mask_overlay = crop.clone();
+        cv::Mat tint(crop.size(), crop.type(), cv::Scalar(0, 255, 0));
+        cv::Mat blended;
+        cv::addWeighted(crop, 0.75, tint, 0.25, 0.0, blended);
+        blended.copyTo(mask_overlay, mask);
+    }
+    tile(mask_overlay, 320, false);
+    cv::Mat overlay = crop.clone();
+    drawWangangDetection(overlay, cv::Rect(cv::Point(), crop.size()), result);
+    tile(overlay, 620, false);
+    int y = 90;
+    auto line = [&](const std::string& value) { text(value, 930, y, white); y += 25; };
+    line("Pixels below refer to the original ROI, before display scaling.");
+    line("Segmentation: interpolate foreground-background scores, >0=steel.");
+    line("Largest connected component only; trim 2% at both ends.");
+    line("Scan median-smoothed edges using adjacent segments at three scales.");
+    line("Centerline turn >= 0.8 deg; each edge turns >= 0.4 deg in the same direction.");
+    line("Both edges must exceed max(2.5 px, 4% width) across three outer blocks.");
+    line("Cyan/magenta: fitted directions. Circle: strongest candidate split.");
+    if (result.bend_row >= 0) {
+        line(cv::format("Split y=%d | fit length per side=%d px", result.bend_row, result.fit_length));
+        line(cv::format("Angles %.2f -> %.2f deg | change %.2f deg",
+            result.angle_before, result.angle_after, result.angle_after - result.angle_before));
+        line(cv::format("Sustained departure %.2f px | required %.2f px",
+            result.sustained_offset, result.offset_threshold));
+    } else {
+        line("No candidate with consistent turns on both edges.");
+    }
+    line("Legacy charts below show edge offsets for comparison only.");
+    line("Blue=left; orange=right; gray=+/- threshold; green=legacy hit.");
+    line(cv::format("Trimmed y=%d..%d | baseline y=%d..%d",
+        result.first_row, result.left_edge.empty() ? 0 : result.left_edge.back().y,
+        result.baseline_start, result.baseline_end));
+    auto chart = [&](const std::vector<WangangWindow>& windows, const char* title, int top) {
+        text(title, 930, top, white);
+        if (windows.empty()) { text("No windows (see failure reason above)", 930, top + 25, gray); return; }
+        double extent = 2;
+        int hits = 0;
+        double min_threshold = windows.front().threshold, max_threshold = min_threshold;
+        for (const auto& w : windows) {
+            extent = std::max({extent, std::abs(w.left_offset), std::abs(w.right_offset), w.threshold});
+            min_threshold = std::min(min_threshold, w.threshold);
+            max_threshold = std::max(max_threshold, w.threshold);
+            hits += w.direction != 0;
+        }
+        text(cv::format("hits=%d/%d threshold=%.2f..%.2f px range=+/-%.2f px",
+             hits, static_cast<int>(windows.size()), min_threshold, max_threshold, extent), 930, top + 25, white);
+        const int plot_top = top + 55, plot_height = (height - 560) / 2 - 145;
+        const int center = 1330;
+        const double scale = 350.0 / extent;
+        const int length = std::max(1, static_cast<int>(result.left_edge.size()));
+        cv::line(canvas, {center, plot_top}, {center, plot_top + plot_height}, gray, 1);
+        for (const auto& w : windows) {
+            const int row = plot_top + cvRound((w.start + w.height / 2.0) / length * plot_height);
+            const int left = center + cvRound(w.left_offset * scale);
+            const int right = center + cvRound(w.right_offset * scale);
+            for (const int sign : {-1, 1})
+                cv::circle(canvas, {center + cvRound(sign * w.threshold * scale), row}, 2, gray, -1);
+            cv::circle(canvas, {left, row}, 3, left_color, -1);
+            cv::circle(canvas, {right, row}, 3, right_color, -1);
+            if (w.direction) cv::circle(canvas, {945, row}, 3, cv::Scalar(80, 230, 90), -1);
+        }
+        const auto strongest = std::max_element(windows.begin(), windows.end(), [](const auto& a, const auto& b) {
+            const auto strength = [](const auto& w) {
+                return w.left_offset * w.right_offset > 0
+                    ? std::min(std::abs(w.left_offset), std::abs(w.right_offset)) / w.threshold : 0.0;
+            };
+            return strength(a) < strength(b);
+        });
+        text(cv::format("Strongest paired window: y=%d h=%d ref=%d dir=%d",
+            result.first_row + strongest->start, strongest->height,
+            strongest->reference_start < 0 ? -1 : result.first_row + strongest->reference_start,
+            strongest->direction), 930, plot_top + plot_height + 25, white);
+        text(cv::format("left=%.3f right=%.3f threshold=%.3f px (candidate, not final verdict)",
+            strongest->left_offset, strongest->right_offset, strongest->threshold),
+            930, plot_top + plot_height + 50, white);
+    };
+    chart(result.body_windows, "BODY residual vs fitted baseline (top to bottom)", 470);
+    chart(result.tip_windows, "TIP change vs inward reference (top to bottom)", 470 + (height - 560) / 2);
+    return canvas;
 }
 
 } // namespace JHDeepCore::Pipeline

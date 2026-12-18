@@ -28,9 +28,19 @@ struct WangangDetection {
     std::vector<cv::Point> right_baseline;
     std::vector<WangangWindow> body_windows;
     std::vector<WangangWindow> tip_windows;
+    std::vector<cv::Point> centerline;
+    int bend_row = -1;
+    int fit_length = 0;
+    double angle_before = 0;
+    double angle_after = 0;
+    double sustained_offset = 0;
+    double offset_threshold = 0;
+    cv::Point before_start, before_end, after_start, after_end;
 };
 
 WangangDetection detectWangang(const cv::Mat& mask);
 void drawWangangDetection(cv::Mat& image, const cv::Rect& region, const WangangDetection& detection);
+cv::Mat createWangangDiagnostic(const cv::Mat& crop, const cv::Mat& mask,
+                               const cv::Rect& region, const WangangDetection& detection);
 
 } // namespace JHDeepCore::Pipeline

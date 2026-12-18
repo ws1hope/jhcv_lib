@@ -494,11 +494,12 @@ OcrTfWgWangangResult OcrTfWgPipeline::processWangang(const std::string& station_
         const cv::Rect bounds = result.rois.empty() ? cv::Rect(cv::Point(), crop.size())
                                                     : result.rois[i].bounds;
         WangangDetection detection;
+        cv::Mat mask;
         if (!wangang_) {
             detection.reason = "Model unavailable";
         } else {
             try {
-                const cv::Mat mask = wangang_->InferBinarySegmentationMask(crop);
+                mask = wangang_->InferBinarySegmentationMask(crop);
                 detection = detectWangang(mask);
             } catch (const std::exception& error) {
                 detection.reason = "Inference failed";
@@ -506,17 +507,15 @@ OcrTfWgWangangResult OcrTfWgPipeline::processWangang(const std::string& station_
             }
         }
         drawWangangDetection(result.annotated_image, bounds, detection);
+        result.diagnostic_images.push_back(createWangangDiagnostic(crop, mask, bounds, detection));
         has_alert = has_alert || detection.bent;
         failed = failed || !detection.valid;
         if (verbose) {
-            const auto hits = [](const std::vector<WangangWindow>& windows) {
-                return std::count_if(windows.begin(), windows.end(), [](const WangangWindow& window) {
-                    return window.direction != 0;
-                });
-            };
             std::cout << "[DEBUG] wangang ROI " << i + 1 << ": " << detection.reason
-                      << ", body " << hits(detection.body_windows) << '/' << detection.body_windows.size()
-                      << ", tip " << hits(detection.tip_windows) << '/' << detection.tip_windows.size() << '\n';
+                      << ", split y=" << detection.bend_row
+                      << ", turn=" << detection.angle_after - detection.angle_before
+                      << " deg, sustained departure=" << detection.sustained_offset
+                      << " px (required " << detection.offset_threshold << " px)\n";
         }
     }
     result.state_flag = has_alert ? "YES" : failed ? "NG" : "NO";

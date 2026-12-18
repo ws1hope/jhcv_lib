@@ -78,6 +78,7 @@ struct OcrTfWgRoiDraw {
 
 // 单图弯钢检测结果，图像和 ROI 均采用旋转后的坐标
 struct OcrTfWgWangangResult {
+    std::vector<cv::Mat> diagnostic_images;
     const char* state_flag = "NA";
     cv::Mat rotated_image;              // 旋转后的整图（east 左转90°/west 右转90°，其余不旋转）
     std::vector<OcrTfWgRoiDraw> rois;   // 旋转后图上的检测区域

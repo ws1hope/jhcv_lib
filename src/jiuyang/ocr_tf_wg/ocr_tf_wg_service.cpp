@@ -508,6 +508,35 @@ private:
                 t->tm_hour, t->tm_min, t->tm_sec, (int)now_ms)).string();
         }
 
+        const auto diagnostic_base = std::filesystem::path(save_path);
+        for (size_t i = 0; i < wr.diagnostic_images.size(); ++i) {
+            cv::Mat diagnostic;
+            cv::copyMakeBorder(wr.diagnostic_images[i], diagnostic, 90, 0, 0, 0,
+                               cv::BORDER_CONSTANT, cv::Scalar(24, 24, 24));
+            const std::vector<std::string> context = {
+                cv::format("station=%s ROI=%d aggregate=%s", station_id.c_str(),
+                    static_cast<int>(i + 1), wr.state_flag),
+                "source=" + picture_path,
+                "model=" + config_.wangang_model
+            };
+            for (size_t row = 0; row < context.size(); ++row) {
+                cv::putText(diagnostic, context[row], cv::Point(20, 23 + static_cast<int>(row) * 26),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(235, 235, 235), 1, cv::LINE_AA);
+            }
+            const auto diagnostic_path = diagnostic_base.parent_path() /
+                (diagnostic_base.stem().string() + cv::format("_debug_roi%02d.png", static_cast<int>(i + 1)));
+            try {
+                if (cv::imwrite(diagnostic_path.string(), diagnostic)) {
+                    fout << "wangang diagnostic saved: " << diagnostic_path.string() << std::endl;
+                    if (verbose) std::cout << "[INFO] Wangang diagnostic saved: " << diagnostic_path.string() << std::endl;
+                } else {
+                    fout << "wangang diagnostic save failed: " << diagnostic_path.string() << std::endl;
+                }
+            } catch (const cv::Exception& error) {
+                fout << "wangang diagnostic save failed: " << error.what() << std::endl;
+            }
+        }
+
         if (cv::imwrite(save_path, wr.annotated_image.empty() ? src_img : wr.annotated_image)) {
             if (verbose) {
                 std::cout << "[INFO] Wangang annotated image saved: " << save_path << std::endl;

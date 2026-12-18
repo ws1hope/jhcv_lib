@@ -113,6 +113,73 @@ std::string overrideWithHeat(const std::string& text, const HeatMatch& m,
     return tail;
 }
 
+// 按第一个 '#' 拆分识别结果，得到 '#' 前后内容；无 '#' 返回 false
+bool splitByHash(const std::string& text, std::string& prefix, std::string& suffix)
+{
+    size_t pos = text.find('#');
+    if (pos == std::string::npos) return false;
+    prefix = text.substr(0, pos);
+    suffix = text.substr(pos + 1);
+    return true;
+}
+
+// 共识纠错：若某候选之外的其他有效结果 '#' 前内容完全一致，
+// 且候选 '#' 前内容仅比共识前缀多一个 '1'（'1' 可位于任意位置），
+// 则删掉该 '1'，用共识前缀替换候选 '#' 前内容，'#' 与后缀保持不变。
+// 要求至少 3 个其他有效结果一致，避免小样本误纠。返回修正数量。
+int fixExtraOneByConsensus(std::vector<BilletResult>& billets, bool verbose)
+{
+    constexpr size_t kMinConsensusOthers = 3;
+
+    std::vector<size_t> valid_idx;
+    std::vector<std::string> prefixes(billets.size());
+    std::vector<std::string> suffixes(billets.size());
+    for (size_t i = 0; i < billets.size(); i++) {
+        if (billets[i].ocr_text.empty()) continue;
+        if (!splitByHash(billets[i].ocr_text, prefixes[i], suffixes[i])) continue;
+        valid_idx.push_back(i);
+    }
+    if (valid_idx.size() < kMinConsensusOthers + 1) return 0;
+
+    int fixed_count = 0;
+    for (size_t i : valid_idx) {
+        const std::string& prefix = prefixes[i];
+        bool all_others_same = true;
+        const std::string* consensus = nullptr;
+        for (size_t j : valid_idx) {
+            if (j == i) continue;
+            if (consensus == nullptr) {
+                consensus = &prefixes[j];
+            } else if (prefixes[j] != *consensus) {
+                all_others_same = false;
+                break;
+            }
+        }
+        if (!all_others_same || consensus == nullptr) continue;
+        if (prefix.size() != consensus->size() + 1) continue;
+
+        // 尝试删除前缀中任意位置的一个 '1'，删除后需与共识前缀完全一致
+        bool matched = false;
+        for (size_t pos = 0; pos < prefix.size(); pos++) {
+            if (prefix[pos] != '1') continue;
+            if (prefix.substr(0, pos) + prefix.substr(pos + 1) == *consensus) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
+
+        std::string old_text = billets[i].ocr_text;
+        billets[i].ocr_text = *consensus + "#" + suffixes[i];
+        fixed_count++;
+        if (verbose) {
+            std::cout << "[DEBUG] consensus fix (extra '1'): \"" << old_text
+                      << "\" -> \"" << billets[i].ocr_text << "\"" << std::endl;
+        }
+    }
+    return fixed_count;
+}
+
 } // namespace
 
 ZbhcPipeline::ZbhcPipeline(const ZbhcServerConfig& config)
@@ -628,6 +695,10 @@ const int pad_x = 30, pad_y = 5;
             result.billets.push_back(billet_result);
         }
     }
+
+    // ===== 共识纠错：去掉 '#' 前多识别出的一个 '1' =====
+    // 在重复标记与生成结果图之前执行，保证输出文本和结果图均使用修正后的结果。
+    fixExtraOneByConsensus(result.billets, verbose);
 
     // ===== 标记完全重复的坯料结果 =====
     // 同一张图内，ocr_text 非空且与前面某坯料完全相同时，标记为重复（保留首次出现），
